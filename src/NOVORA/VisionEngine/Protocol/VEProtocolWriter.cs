@@ -10,6 +10,7 @@ public sealed class VEProtocolWriter
 {
     private readonly Stream _stream;
     private bool _sessionWritten;
+    private int _maxPacketLengthVE = VEProtocolConstants.MaxPacketLengthVE;
 
     public VEProtocolWriter(Stream stream)
     {
@@ -30,11 +31,12 @@ public sealed class VEProtocolWriter
         BinaryPrimitives.WriteUInt32BigEndian(codecId, (uint)codec);
 
         await _stream.WriteAsync(codecId, cancellationToken).ConfigureAwait(false);
-        await WriteSessionHeaderAsync(session, cancellationToken).ConfigureAwait(false);
+        _maxPacketLengthVE =
+            await WriteSessionHeaderAsync(session, cancellationToken).ConfigureAwait(false);
         _sessionWritten = true;
     }
 
-    public ValueTask WriteSessionUpdateAsync(
+    public async ValueTask WriteSessionUpdateAsync(
         VEProtocolSession session,
         CancellationToken cancellationToken = default)
     {
@@ -42,7 +44,8 @@ public sealed class VEProtocolWriter
             throw new InvalidOperationException("La sesión inicial de video todavía no fue escrita.");
         ArgumentNullException.ThrowIfNull(session);
         session.ValidateVE();
-        return WriteSessionHeaderAsync(session, cancellationToken);
+        _maxPacketLengthVE =
+            await WriteSessionHeaderAsync(session, cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask WriteVideoPacketAsync(
@@ -54,8 +57,11 @@ public sealed class VEProtocolWriter
     {
         if (!_sessionWritten)
             throw new InvalidOperationException("La sesión de video debe escribirse antes que sus paquetes.");
-        if (payload.IsEmpty || payload.Length > VEProtocolConstants.MaxPacketLengthVE)
-            throw new ArgumentException("El payload de video tiene una longitud inválida.", nameof(payload));
+        if (payload.IsEmpty || payload.Length > _maxPacketLengthVE)
+            throw new ArgumentException(
+                $"El payload de video supera el límite de sesión de " +
+                $"{_maxPacketLengthVE} bytes.",
+                nameof(payload));
         if (isConfiguration && presentationTimeUs is not null)
             throw new ArgumentException("Un paquete de configuración no debe incluir PTS.", nameof(presentationTimeUs));
         if (!isConfiguration && (presentationTimeUs is null or < 0 ||
@@ -79,6 +85,7 @@ public sealed class VEProtocolWriter
         byte[] codecId = new byte[VEProtocolConstants.CodecIdSizeVE];
         BinaryPrimitives.WriteUInt32BigEndian(codecId, (uint)codec);
         await _stream.WriteAsync(codecId, cancellationToken).ConfigureAwait(false);
+        _maxPacketLengthVE = VEProtocolConstants.MaxPacketLengthVE;
         _sessionWritten = true;
     }
 
@@ -96,7 +103,7 @@ public sealed class VEProtocolWriter
     {
         if (!_sessionWritten)
             throw new InvalidOperationException("La sesión debe escribirse antes que sus paquetes.");
-        if (payload.IsEmpty || payload.Length > VEProtocolConstants.MaxPacketLengthVE)
+        if (payload.IsEmpty || payload.Length > _maxPacketLengthVE)
             throw new ArgumentException("El payload tiene una longitud inválida.", nameof(payload));
         if (presentationTimeUs < 0 || (ulong)presentationTimeUs > VEProtocolConstants.PacketPtsMaskVE)
             throw new ArgumentOutOfRangeException(nameof(presentationTimeUs));
@@ -129,16 +136,25 @@ public sealed class VEProtocolWriter
         }
     }
 
-    private async ValueTask WriteSessionHeaderAsync(
+    private async ValueTask<int> WriteSessionHeaderAsync(
         VEProtocolSession session,
         CancellationToken cancellationToken)
     {
+        int wireMaxPacketLength = Math.Min(
+            VEProtocolConstants.RoundUpToPacketUnitVE(session.MaxPacketLength),
+            VEProtocolConstants.MaxPacketLengthForResolutionVE(
+                session.Width,
+                session.Height));
+
         byte[] header = new byte[VEProtocolConstants.PacketHeaderSizeVE];
         header[0] = 0x80;
         header[1] = checked((byte)(session.RotationDegrees / 90));
+        header[2] = checked((byte)(
+            wireMaxPacketLength / VEProtocolConstants.PacketLengthUnitVE));
         if (session.ClientResized) header[3] = 0x01;
         BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(4, 4), checked((uint)session.Width));
         BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(8, 4), checked((uint)session.Height));
         await _stream.WriteAsync(header, cancellationToken).ConfigureAwait(false);
+        return wireMaxPacketLength;
     }
 }

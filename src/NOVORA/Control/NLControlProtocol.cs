@@ -5,11 +5,6 @@ using System.Text.Json;
 namespace NOVORA.Control;
 
 public sealed record NLControlOption(string Value, string Label);
-public sealed record NLControlMetric<T>(T Value, DateTimeOffset SampledAtUtc, TimeSpan Window)
-{
-    public bool IsFreshVE(DateTimeOffset nowUtc, TimeSpan maxAge) =>
-        nowUtc >= SampledAtUtc && nowUtc - SampledAtUtc <= maxAge;
-}
 public sealed record NLControlLinkTelemetry(double RoundTripMs, double PacketLossPercent,
     double TxMbps, double RxMbps, DateTimeOffset SampledAtUtc);
 public sealed record NLControlVisionTelemetry(int Width, int Height, double FramesPerSecond,
@@ -40,6 +35,8 @@ public sealed record NLControlVideoChanges(string Profile, string Bitrate, strin
     string Monitor, string PresentationMode = "Window");
 public sealed record NLControlMedia(bool CanCapture, bool CanRecord, bool Recording, string Message,
     bool Starting = false, bool AudioIncluded = false);
+public sealed record NLControlAppUpdate(string PackageId, long VersionCode, string VersionName,
+    string Sha256, string ReleaseUrl, long Size);
 public sealed record NLControlExIn(bool Detected, string DeviceName, string VidPid,
     int LeftX, int LeftY, int RightX, int RightY, int LeftTrigger, int RightTrigger,
     string[] Buttons, bool Calibrating, bool Calibrated, double Deadzone, string Message,
@@ -60,7 +57,7 @@ public sealed record NLControlSnapshot(
     NLControlOption[] Bitrates, NLControlOption[] Profiles, NLControlOption[] AudioOutputs, NLControlEngines? Engines = null,
     NLControlVideoSettings? VideoSettings = null, NLControlMedia? Media = null, bool FileSharing = false,
     NLControlExIn? ExIn = null, NLControlAcceleration? Acceleration = null,
-    NLControlNetworkCapabilities? Capabilities = null);
+    NLControlNetworkCapabilities? Capabilities = null, NLControlAppUpdate? AppUpdate = null);
 public sealed record NLControlRequest(int Version, long Id, string Action, string? Value = null,
     long Revision = -1, string? Code = null);
 public sealed record NLControlReply(int Version, long Id, bool Success, string Message,
@@ -68,10 +65,22 @@ public sealed record NLControlReply(int Version, long Id, bool Success, string M
 public sealed record NLControlVideoSourceOffer(int Port, string Token, int Bitrate, int MaxSize, int Fps,
     int ControlPort = 0, string ControlToken = "", int AudioPort = 0, string AudioToken = "",
     bool MuteDeviceAudio = false, bool AudioEnabled = true,
-    long CaptureGeneration = 0, NLControlNetworkCapabilities? CaptureCapabilities = null);
+    long CaptureGeneration = 0, NLControlNetworkCapabilities? CaptureCapabilities = null,
+    int FilesPort = 0, string FilesToken = "", int FilesWireVersion = 0,
+    string AudioSource = NLControlAudioSource.Output);
+
+/// <summary>Audio the phone sends on the audio channel: device playback (default) or the phone microphone.</summary>
+public static class NLControlAudioSource
+{
+    public const string Output = "Output";
+    public const string Microphone = "Microphone";
+    public static bool IsValid(string? value) => value is Output or Microphone;
+}
+
 public sealed record NLControlTunnelBootstrap(NLControlLanInvitation Invitation, string Transport);
 public sealed record NLControlLinkOffer(string Host, int Port, string Fingerprint, string Token,
     string Transport = "LAN");
+public sealed record NLControlUsbLinkOffer(string Transport, string Token);
 public sealed record NLControlLinkHello(int Version, string Token, string Channel = "DATA");
 public sealed record NLControlInputCommand(
     int Type, int KeyAction = 0, uint Keycode = 0, uint Repeat = 0, uint MetaState = 0,
@@ -92,6 +101,7 @@ public sealed record NLControlInputResponse(int Type, string? Text = null, ulong
     public const int CapturePolicyAckType = 3;
     public const int NetworkEchoType = 4;
     public const int CaptureTelemetryType = 5;
+    public const int InputErrorType = 6;
 }
 
 /// <summary>Framed JSON: USB uses loopback ADB; LAN requires the pinned TLS transport. Never expose raw frames on a LAN socket.</summary>

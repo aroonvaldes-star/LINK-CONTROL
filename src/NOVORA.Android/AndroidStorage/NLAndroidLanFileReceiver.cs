@@ -71,15 +71,19 @@ internal sealed class NLAndroidLanFileReceiver : IAsyncDisposable
 
     private async Task<string> HandleAsync(string action, string? json, CancellationToken cancellationToken)
     {
-        if (json is null || json.Length > 51000)
+        if (json is null ||
+            json.Length > NLControlFileProtocolV1.MaxJsonMessageBytes)
             throw new InvalidDataException("Mensaje de archivo LAN inválido.");
         NLControlFileMessage message = JsonSerializer.Deserialize<NLControlFileMessage>(json)
             ?? throw new InvalidDataException("Mensaje de archivo LAN vacío.");
         if (!Guid.TryParseExact(message.Id, "N", out _))
             throw new InvalidDataException("Identificador de archivo LAN inválido.");
 
-        if (action == "file.begin")
+        if (action == NLControlFileProtocolV1.BeginAction)
         {
+            if (!NLFileProtocolPolicy.IsLegacyEnabled())
+                throw new InvalidDataException(
+                    "FILES v1 se retiró; actualiza la PC para usar FILES v2.");
             if (_output is not null) throw new InvalidOperationException("Ya hay una transferencia LAN activa.");
             if (message.Length < 0 || message.Length > NLControlFileReceiver.MaxLength)
                 throw new InvalidDataException("El máximo por archivo es 2 GiB.");
@@ -96,22 +100,26 @@ internal sealed class NLAndroidLanFileReceiver : IAsyncDisposable
             _id = message.Id;
             _length = message.Length;
             _received = 0;
+            NLFileProtocolTelemetry.RecordLegacyTransfer();
             return "Recepción LAN preparada.";
         }
 
         if (message.Id != _id || _output is null || _hash is null || _temporary is null)
             throw new InvalidOperationException("La transferencia LAN ya no está activa.");
-        if (action == "file.cancel")
+        if (action == NLControlFileProtocolV1.CancelAction)
         {
             Reset();
             return "Transferencia LAN cancelada.";
         }
-        if (action == "file.chunk")
+        if (action == NLControlFileProtocolV1.ChunkAction)
         {
-            if (message.Data is null || message.Data.Length > NLControlFileReceiver.ChunkLength * 2 ||
+            if (message.Data is null ||
+                message.Data.Length > NLControlFileProtocolV1.MaxChunkHexChars ||
                 message.Offset != _received)
                 throw new InvalidDataException("Bloque LAN fuera de secuencia.");
-            byte[] data = Convert.FromHexString(message.Data);
+            byte[] data;
+            try { data = Convert.FromHexString(message.Data); }
+            catch (FormatException ex) { throw new InvalidDataException("Bloque LAN hexadecimal inválido.", ex); }
             if (data.Length == 0 || _received + data.Length > _length)
                 throw new InvalidDataException("Tamaño de bloque LAN inválido.");
             await _output.WriteAsync(data, cancellationToken).ConfigureAwait(false);

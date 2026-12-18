@@ -8,6 +8,7 @@ using Android.Graphics;
 using Android.Graphics.Drawables;
 using NOVORA.Control;
 using NOVORA.AndroidService;
+using NOVORA.AndroidStorage;
 using Android.Content.PM;
 using Android.Media.Projection;
 using NOVORA.AndroidVideo;
@@ -15,11 +16,11 @@ using NOVORA.AndroidApp;
 
 namespace NOVORA.AndroidUI;
 
-[Activity(Name = "com.novora.appcontrol.MainActivity", Label = "LINK Control", MainLauncher = true,
+[Activity(Name = "com.linkcontrol.novora.MainActivity", Label = "LINK Control", MainLauncher = true,
     Exported = true, LaunchMode = LaunchMode.SingleTop, Theme = "@android:style/Theme.Material.NoActionBar",
     ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize |
         ConfigChanges.SmallestScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.KeyboardHidden)]
-public sealed class NLAndroidUIActivity : Activity
+public sealed partial class NLAndroidUIActivity : Activity
 {
     private LinearLayout _body = null!;
     private ScrollView _connectionPage = null!, _dashboardPage = null!, _enginesPage = null!, _exInPage = null!, _filesPage = null!, _settingsPage = null!;
@@ -29,6 +30,10 @@ public sealed class NLAndroidUIActivity : Activity
     private TextView _engineState = null!;
     private Button _videoEngine = null!, _videoRestart = null!, _linkEngine = null!;
     private Button? _tabHome;
+    private Button? _tabExIn;
+    private Button? _tabEngines;
+    private Button? _tabFiles;
+    private Button? _tabSettings;
     private readonly List<TextView> _headerStates = [];
     private TextView _homeLinkState = null!, _homeVideoState = null!, _homeExInState = null!;
     private TextView _homePcState = null!, _homePhoneState = null!, _homeTransportState = null!, _homeEngineCount = null!;
@@ -41,6 +46,10 @@ public sealed class NLAndroidUIActivity : Activity
     private TextView _videoResolution = null!, _videoFps = null!, _videoBitrate = null!, _settingsVisibility = null!;
     private TextView _engineExInIdentity = null!, _engineExInPolling = null!, _engineExInProcessing = null!, _engineExInJitter = null!;
     private TextView _usbState = null!, _filesStatus = null!;
+    private TextView _filesFolderState = null!, _filesPermissionsState = null!;
+    private TextView _filesFileProgressLabel = null!, _filesTotalProgressLabel = null!;
+    private ProgressBar _filesFileProgressBar = null!, _filesTotalProgressBar = null!;
+    private Button _filesPickFolder = null!, _filesGrantPermissions = null!, _filesCancelSend = null!;
     private TextView _exInDevice = null!, _exInFamily = null!, _exInConnection = null!;
     private TextView _exInIdentity = null!, _exInCapabilities = null!, _exInDiagnostic = null!, _exInBattery = null!, _exInLive = null!;
     private NLAndroidUIControllerLiveView _exInController = null!;
@@ -55,6 +64,7 @@ public sealed class NLAndroidUIActivity : Activity
     private NLControlSessionPhase _lastRenderedPhase = NLControlSessionPhase.Disconnected;
     private Spinner _bitrate = null!, _profile = null!, _audio = null!;
     private TextView _accelerationState = null!;
+    private TextView _cfgAccessibilityState = null!, _cfgPermissionsState = null!, _cfgBatteryState = null!, _cfgFolderState = null!;
     private NLAndroidServiceControl? _service;
     private NLAndroidUIServiceConnection? _connection;
     private bool _bound;
@@ -74,7 +84,7 @@ public sealed class NLAndroidUIActivity : Activity
     private LinearLayout _homeActions = null!, _lanCodePanel = null!;
     private LinearLayout _welcomeStage = null!, _choiceStage = null!, _motorsStage = null!;
     private TextView _welcomeDetail = null!, _motorConnection = null!;
-    private Button _chooseUsb = null!, _chooseLan = null!;
+    private Button _chooseUsb = null!, _chooseLan = null!, _welcomeChooseRoute = null!;
     private ImageButton _changeRoute = null!;
     private Button _motorVideo = null!, _motorLink = null!, _motorExIn = null!;
     private bool _showingRouteChoices;
@@ -82,6 +92,7 @@ public sealed class NLAndroidUIActivity : Activity
     private bool _routeScanPending;
     private bool _lanRouteAvailable, _usbRouteAvailable;
     private bool _lanCodeOpen;
+    private bool _lanCodeFromRouteButton;
     private int _homeActionColumns;
     private Button _lanPair = null!, _lanSearch = null!;
     private CheckBox _lanRemember = null!, _lanAuto = null!;
@@ -90,6 +101,8 @@ public sealed class NLAndroidUIActivity : Activity
     private const int VpnRequest = 216;
     private const int VideoProjectionRequest = 217;
     private const int AudioPermissionRequest = 218;
+    private const int FilesFolderTreeRequest = 219;
+    private const int FilesPermissionsRequest = 220;
     private readonly NLAndroidVideoProjectionRequest<Intent> _videoProjectionRequest = new();
     private bool _videoProjectionAudioDecisionReady;
     private long? _pcVideoAuthorizationObservedId;
@@ -190,8 +203,8 @@ public sealed class NLAndroidUIActivity : Activity
         Card(() => {
             Label("VIDEO", 15);
             _monitor = SettingRow("Monitor del PC");
-            _profile = SettingRow("Perfil de VisionEngine y NVIDIA");
-            Muted("Los perfiles distintos de Software permiten a VisionEngine solicitar NVIDIA. El estado de aceleración confirma si NVDEC quedó activo.");
+            _profile = SettingRow("Perfil de VisionEngine");
+            Muted("Los perfiles distintos de Software permiten a VisionEngine solicitar aceleración por hardware. El estado confirma qué backend quedó activo.");
             _accelerationState = Muted("Aceleración: esperando estado de VisionEngine.");
             _bitrate = SettingRow("Bitrate");
             _resolution = SettingRow("Resolución");
@@ -210,8 +223,36 @@ public sealed class NLAndroidUIActivity : Activity
             _settingsExInState = StatusLine("Estado", "No detectado");
             Muted("La calibración y los controles de ExInEngine se manejan solo en NOVORA PC.");
         });
+        var androidFeaturesSection = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        _body = androidFeaturesSection;
+        _body.AddView(NLAndroidUIComponents.SectionTitle(this, "Funciones del teléfono"));
+        Card(() => {
+            Label("PERMISOS DEL TELÉFONO", 15);
+            Muted("Permisos necesarios para compartir pantalla, enviar archivos y controlar el teléfono.");
+            _cfgAccessibilityState = StatusLine("Control remoto", "Comprobando...");
+            Button("Activar control remoto", () => { OpenAndroidSettings(Android.Provider.Settings.ActionAccessibilitySettings); return Task.CompletedTask; });
+            _cfgPermissionsState = StatusLine("Notificaciones y audio", "Comprobando...");
+            Button("Dar permisos", () => { RequestFilesTabPermissions(); return Task.CompletedTask; });
+            _cfgBatteryState = StatusLine("Mantener activa en segundo plano", "Comprobando...");
+            Button("Permitir sin límite de batería", () => { RequestIgnoreBatteryOptimizations(); return Task.CompletedTask; });
+            _cfgFolderState = StatusLine("Carpeta para guardar archivos", "Comprobando...");
+            Button("Elegir carpeta", () => { OpenFilesFolderPicker(); return Task.CompletedTask; });
+        });
+        settingsSections.AddView(androidFeaturesSection, new LinearLayout.LayoutParams(-1, -2));
+        settingsSections.AddView(linkSection, new LinearLayout.LayoutParams(-1, -2));
+        settingsSections.AddView(videoSection, new LinearLayout.LayoutParams(-1, -2));
+        settingsSections.AddView(audioSection, new LinearLayout.LayoutParams(-1, -2));
+        settingsSections.AddView(exInSection, new LinearLayout.LayoutParams(-1, -2));
         _body = settingsBody;
         settingsBody.AddView(NLAndroidUIVisionSettingsPage.ApplyHint(this));
+        RefreshAndroidFeaturesConfigUi();
+        Card(() => {
+            Label("Actualización de LINK Control", 15);
+            _updateLinkStatus = Muted("Las actualizaciones se buscan en el repositorio de LINK Control.");
+            _updateLinkButton = Button("Instalar actualización", OpenUpdateLINKAsync);
+            _updateLinkButton.Visibility = ViewStates.Gone;
+            _updateLinkCheckButton = Button("Buscar actualización", () => CheckUpdateLINKGitHubAsync(manual: true));
+        });
         var version = new TextView(this) {
             Text = "v" + (PackageManager?.GetPackageInfo(PackageName!, PackageInfoFlags.MatchAll)?.VersionName ?? "—"),
             TextSize = 12, Gravity = GravityFlags.Center
@@ -235,22 +276,40 @@ public sealed class NLAndroidUIActivity : Activity
         var row = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         row.SetGravity(GravityFlags.CenterVertical);
         _body.AddView(row, new LinearLayout.LayoutParams(-1, -2));
-        var parent = _body;
-        var labels = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        row.AddView(labels, new LinearLayout.LayoutParams(0, -2, 1));
-        _body = labels;
-        var title = Label("LINK Control", 20);
-        title.SetTypeface(null, TypefaceStyle.Bold);
-        title.SetPadding(0, Dp(2), 0, 0);
+        var wordmark = new ImageView(this) { ContentDescription = "NOVORA-LINK" };
+        wordmark.SetImageResource(Resource.Drawable.novora_brand);
+        wordmark.SetScaleType(ImageView.ScaleType.FitStart);
+        wordmark.SetAdjustViewBounds(true);
+        wordmark.SetColorFilter(NLAndroidUITheme.IsDark(this) ? Color.White : Color.ParseColor("#0F172A"));
+        row.AddView(wordmark, new LinearLayout.LayoutParams(0, Dp(34), 1));
+        var themePill = new Button(this);
+        themePill.SetAllCaps(false);
+        StyleThemeBrandPill(themePill);
+        themePill.Click += (_, _) => { NLAndroidUITheme.Toggle(this); Recreate(); };
+        row.AddView(themePill, new LinearLayout.LayoutParams(-2, Dp(36)));
+
         string version = PackageManager?.GetPackageInfo(PackageName!, PackageInfoFlags.MatchAll)?.VersionName ?? "desconocida";
         var product = Muted($"ANDROID · LINK Control · v{version}");
         product.TextSize = 12;
+        product.Gravity = GravityFlags.CenterHorizontal;
         var state = Muted("●  USB OFF  ·  0/3 Engines activos");
         state.TextSize = 12;
+        state.Gravity = GravityFlags.CenterHorizontal;
         state.SetTextColor(Color.ParseColor(Palette.Error));
         _headerStates.Add(state);
-        _body = parent;
-        row.AddView(CreateThemeLogo(), new LinearLayout.LayoutParams(Dp(56), Dp(56)));
+    }
+
+    private void StyleThemeBrandPill(Button button)
+    {
+        bool isDark = NLAndroidUITheme.IsDark(this);
+        button.Visibility = ViewStates.Visible;
+        button.Text = isDark ? "🌙 Dark" : "☀ Light";
+        button.ContentDescription = isDark ? "Activar tema LIGHT" : "Activar tema DARK";
+        button.TextSize = 12;
+        button.SetTypeface(null, TypefaceStyle.Bold);
+        button.SetTextColor(Color.ParseColor(isDark ? "#E6F7FA" : "#92400E"));
+        button.SetPadding(Dp(12), 0, Dp(12), 0);
+        button.Background = NLAndroidUIVisual.Surface(this, isDark ? "#0F1D22" : "#FFFFFF", isDark ? "#35D7E9" : "#D97706", 18);
     }
     private ImageButton CreateThemeLogo()
     {
@@ -276,7 +335,6 @@ public sealed class NLAndroidUIActivity : Activity
         page.LayoutChange += (_, _) => LayoutHomeActions(page);
         LayoutHomeActions(page);
         BindStandardHeader(page);
-        page.FindViewById<Button>(Resource.Id.header_theme)!.Visibility = ViewStates.Gone;
 
         _homeConnectionChip = page.FindViewById<Button>(Resource.Id.home_connection_chip)!;
         _homePcState = page.FindViewById<TextView>(Resource.Id.home_pc_state)!;
@@ -312,6 +370,14 @@ public sealed class NLAndroidUIActivity : Activity
         _lanPeerLabel = page.FindViewById<TextView>(Resource.Id.primary_lan_peer)!;
         _lanFingerprint = page.FindViewById<TextView>(Resource.Id.primary_lan_fingerprint)!;
         _lanFingerprintConfirmed = page.FindViewById<CheckBox>(Resource.Id.primary_lan_confirm_fingerprint)!;
+        foreach (var check in new[] { _lanRemember, _lanAuto, _lanFingerprintConfirmed })
+        {
+            check.SetTextColor(Color.ParseColor(Palette.Text));
+            check.ButtonTintList = Android.Content.Res.ColorStateList.ValueOf(Color.ParseColor(Palette.Accent));
+        }
+        _lanCodeEntry.SetTextColor(Color.ParseColor(Palette.Text));
+        _lanCodeEntry.SetHintTextColor(Color.ParseColor(Palette.Muted));
+        _lanCodeEntry.BackgroundTintList = Android.Content.Res.ColorStateList.ValueOf(Color.ParseColor(Palette.Accent));
         _lanFingerprint.SetTextIsSelectable(true);
         _lanCodeEntry.TextChanged += (_, _) => UpdateLanStartButton();
         BindAsync(_connect, StartUsbFromHomeAsync, true);
@@ -363,6 +429,9 @@ public sealed class NLAndroidUIActivity : Activity
         _welcomeDetail = WelcomeText(_welcomeStage, "Detectando conexión", 16, false);
         _welcomeDetail.Gravity = GravityFlags.Center;
         WelcomeButton(_welcomeStage, "Reintentar detección", () => _ = ResolveInitialRouteAsync());
+        _welcomeChooseRoute = WelcomeButton(_welcomeStage, "Elegir USB o Wi-Fi", () => _ = ReturnToRouteChoicesAsync());
+        _welcomeChooseRoute.ContentDescription = "Detener la reconexión y abrir Enlazar con código";
+        _welcomeChooseRoute.Visibility = ViewStates.Gone;
 
         WelcomeHeader(_choiceStage);
         WelcomeText(_choiceStage, "¿Cómo quieres conectarte?", 22, true).Gravity = GravityFlags.Center;
@@ -370,8 +439,10 @@ public sealed class NLAndroidUIActivity : Activity
         var routes = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         routes.SetPadding(0, Dp(28), 0, Dp(20));
         _choiceStage.AddView(routes, new LinearLayout.LayoutParams(-1, -2));
-        _chooseUsb = WelcomeButton(routes, "♧\n\nUSB", () => _ = SelectRouteAsync("USB"));
-        _chooseLan = WelcomeButton(routes, "⌁\n\nLAN/Wi-Fi", () => _ = SelectRouteAsync("LAN"));
+        _chooseUsb = WelcomeButton(routes, "USB", () => _ = SelectRouteAsync("USB"));
+        _chooseLan = WelcomeButton(routes, "LAN/Wi-Fi", () => _ = SelectRouteAsync("LAN"));
+        SetConnectionBrand(_chooseUsb, Resource.Drawable.link_brand_usb_route);
+        SetConnectionBrand(_chooseLan, Resource.Drawable.link_brand_lan_route);
         foreach (var button in new[] { _chooseUsb, _chooseLan })
         {
             var parameters = new LinearLayout.LayoutParams(0, Dp(220), 1);
@@ -379,6 +450,7 @@ public sealed class NLAndroidUIActivity : Activity
             button.LayoutParameters = parameters;
         }
         WelcomeText(_choiceStage, "Selecciona una conexión para continuar", 13, false).Gravity = GravityFlags.Center;
+        WelcomeButton(_choiceStage, "Archivos, permisos y carpeta receptora", () => ShowPage(_filesPage));
 
         WelcomeHeader(_motorsStage, true);
         _motorConnection = WelcomeText(_motorsStage, "●  Conectado a NOVORA-PC", 14, false);
@@ -386,6 +458,18 @@ public sealed class NLAndroidUIActivity : Activity
         _motorVideo = WelcomeMotorCard(_motorsStage, Resource.Drawable.link_engine_vision, "VisionEngine", ToggleVideoEngineAsync);
         _motorLink = WelcomeMotorCard(_motorsStage, Resource.Drawable.link_engine_network, "LinkEngine", ToggleLinkEngineAsync);
         _motorExIn = WelcomeMotorCard(_motorsStage, Resource.Drawable.link_engine_exin, "Experience Input Engine", ToggleExInEngineAsync);
+        var quickNav = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        quickNav.SetPadding(0, Dp(12), 0, 0);
+        _motorsStage.AddView(quickNav, new LinearLayout.LayoutParams(-1, -2));
+        var openFilesButton = WelcomeButton(quickNav, "Archivos", () => ShowPage(_filesPage));
+        var openSettingsButton = WelcomeButton(quickNav, "Ajustes", () => ShowPage(_settingsPage));
+        for (int index = 0; index < 2; index++)
+        {
+            var navButton = index == 0 ? openFilesButton : openSettingsButton;
+            var navParams = new LinearLayout.LayoutParams(0, Dp(52), 1);
+            navParams.SetMargins(index == 0 ? 0 : Dp(4), Dp(4), index == 0 ? Dp(4) : 0, Dp(4));
+            navButton.LayoutParameters = navParams;
+        }
         ShowWelcomeStage(_welcomeStage);
     }
 
@@ -394,6 +478,18 @@ public sealed class NLAndroidUIActivity : Activity
         Orientation = Orientation.Vertical,
         Visibility = ViewStates.Gone
     };
+
+    private void SetConnectionBrand(Button button, int resource)
+    {
+        var brand = GetDrawable(resource)!.Mutate();
+        brand.SetTint(Color.ParseColor(Palette.Accent));
+        brand.SetBounds(0, 0, Dp(96), Dp(96));
+        button.SetCompoundDrawables(null, brand, null, null);
+        button.CompoundDrawablePadding = Dp(20);
+        button.Gravity = GravityFlags.Center;
+        button.SetTextColor(Color.ParseColor(Palette.Text));
+        button.SetPadding(Dp(8), Dp(32), Dp(8), Dp(24));
+    }
 
     private TextView WelcomeText(LinearLayout parent, string value, int size, bool bold)
     {
@@ -497,6 +593,7 @@ public sealed class NLAndroidUIActivity : Activity
         _routeDiscovery = cancellation;
         _routeScanPending = true;
         _welcomeDetail.Text = "Detectando conexión";
+        UpdateWelcomeChooseRoute();
         ShowWelcomeStage(_welcomeStage);
         try
         {
@@ -507,6 +604,13 @@ public sealed class NLAndroidUIActivity : Activity
             if (_service.Session.Current.Phase == NLControlSessionPhase.Connected) { RenderWelcomeFlow(); return; }
             _routeScanPending = false;
             NLAndroidRouteAction route = NLAndroidUIRoutePolicy.Decide(_usbRouteAvailable, _lanRouteAvailable);
+            if (route == NLAndroidRouteAction.Ask)
+                route = PreferredConnectionRoute() switch
+                {
+                    "USB" => NLAndroidRouteAction.ConnectUsb,
+                    "LAN" => NLAndroidRouteAction.ConnectLan,
+                    _ => NLAndroidRouteAction.Ask
+                };
             if (_showingRouteChoices || route == NLAndroidRouteAction.Ask)
             {
                 _showingRouteChoices = true;
@@ -531,7 +635,41 @@ public sealed class NLAndroidUIActivity : Activity
         {
             if (ReferenceEquals(_routeDiscovery, cancellation)) _routeDiscovery = null;
             _routeScanPending = false;
+            if (_active) UpdateWelcomeChooseRoute();
         }
+    }
+
+    // The way back to the USB/Wi-Fi choice whenever the welcome stage is not in the middle of the
+    // initial route scan: a lost session retries forever while LINK Control is in foreground.
+    private void UpdateWelcomeChooseRoute()
+    {
+        if (_welcomeChooseRoute is null) return;
+        NLControlSessionState? state = _service?.Session.Current;
+        bool connected = state?.Phase == NLControlSessionPhase.Connected;
+        _welcomeChooseRoute.Visibility = !connected && !_routeScanPending ? ViewStates.Visible : ViewStates.Gone;
+    }
+
+    private async Task ReturnToRouteChoicesAsync()
+    {
+        if (!_active) return;
+        _routeDiscovery?.Cancel();
+        _welcomeChooseRoute.Enabled = false;
+        try
+        {
+            // Stop the automatic recovery first, or it could reconnect behind the new choice.
+            if (_service?.Session.Current.Phase != NLControlSessionPhase.Connected) await DisconnectAsync();
+        }
+        catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException or
+                                   System.OperationCanceledException or ObjectDisposedException)
+        {
+            // La sesión ya estaba perdida; la elección de vía sigue adelante.
+        }
+        finally { _welcomeChooseRoute.Enabled = true; }
+        if (!_active) return;
+        // Opens the link-code page directly; leaving it without linking falls back to the USB/Wi-Fi choice.
+        _showingRouteChoices = false;
+        _lanCodeFromRouteButton = true;
+        ShowLanCodePage(true);
     }
 
     private void RenderWelcomeFlow()
@@ -541,19 +679,20 @@ public sealed class NLAndroidUIActivity : Activity
         if (_lanCodeOpen) return;
         if (connected)
         {
-            bool isWifi = state!.Transport == "LAN";
+            bool isWifi = NLAndroidRouteLabel.IsWifi(state!.Transport, this);
             _changeRoute.SetImageResource(isWifi ? Resource.Drawable.link_route_wifi : Resource.Drawable.link_route_usb);
-            _changeRoute.ContentDescription = isWifi ? "Conexión Wi-Fi. Cambiar USB o Wi-Fi" : "Conexión USB. Cambiar USB o Wi-Fi";
+            _changeRoute.ContentDescription = $"Conexión {NLAndroidRouteLabel.Display(state.Transport, this)}. Cambiar USB o Wi-Fi";
             _motorConnection.Text = "●  Conectado a " + SafePeerName(state.Snapshot!.PcName);
             UpdateWelcomeMotors(state.Snapshot);
             if (!_showingRouteChoices) ShowWelcomeStage(_motorsStage);
         }
         else if (!_showingRouteChoices)
         {
-            _welcomeDetail.Text = state?.Phase == NLControlSessionPhase.Connecting
-                ? "Conectando con NOVORA-PC…" : "Detectando conexión";
+            _welcomeDetail.Text = _service?.RecoveryMessage ?? (state?.Phase == NLControlSessionPhase.Connecting
+                ? "Conectando con NOVORA-PC…" : "Detectando conexión");
             ShowWelcomeStage(_welcomeStage);
         }
+        UpdateWelcomeChooseRoute();
     }
 
     private void UpdateWelcomeMotors(NLControlSnapshot snapshot)
@@ -587,8 +726,11 @@ public sealed class NLAndroidUIActivity : Activity
 
     private async Task SelectRouteAsync(string route)
     {
+        SavePreferredConnectionRoute(route);
         _showingRouteChoices = false;
-        if (_service?.Session.Current is { Phase: NLControlSessionPhase.Connected } current && current.Transport == route)
+        // ADB over Wi-Fi counts as the Wi-Fi choice: its session says "USB" but there is no cable.
+        if (_service?.Session.Current is { Phase: NLControlSessionPhase.Connected } current &&
+            NLAndroidRouteLabel.IsWifi(current.Transport, this) == (route == "LAN"))
         {
             RenderWelcomeFlow();
             return;
@@ -602,6 +744,18 @@ public sealed class NLAndroidUIActivity : Activity
         }
         else await ConnectLanAsync();
         RenderWelcomeFlow();
+    }
+
+    private string? PreferredConnectionRoute() =>
+        GetSharedPreferences("novora.connection", FileCreationMode.Private)?
+            .GetString("preferredRoute", null);
+
+    private void SavePreferredConnectionRoute(string route)
+    {
+        if (route is not ("USB" or "LAN")) return;
+        using var editor = GetSharedPreferences("novora.connection", FileCreationMode.Private)!.Edit()!;
+        editor.PutString("preferredRoute", route);
+        editor.Apply();
     }
 
     private Task ToggleExInEngineAsync() => SendAsync("exin.start");
@@ -669,10 +823,9 @@ public sealed class NLAndroidUIActivity : Activity
             }
             _homeActionColumns = columns;
         }
-        int top = landscape
-            ? Math.Min(page.Height / 8, Dp(48))
-            : Math.Min(page.Height / 4, Dp(180));
-        top = Math.Min(top, Math.Max(0, page.Height - Dp(160)));
+        // Every stage starts below the safe system inset; legacy actions must not
+        // push the current detection, connection or engine page down the screen.
+        int top = Dp(16);
         if (content.PaddingTop != top)
             content.SetPadding(content.PaddingLeft, top, content.PaddingRight, content.PaddingBottom);
     }
@@ -712,17 +865,181 @@ public sealed class NLAndroidUIActivity : Activity
     {
         var page = InflatePage(Resource.Layout.nl_android_files, host);
         BindStandardHeader(page);
+        _filesFolderState = page.FindViewById<TextView>(Resource.Id.files_folder_state)!;
+        _filesPermissionsState = page.FindViewById<TextView>(Resource.Id.files_permissions_state)!;
+        _filesPickFolder = page.FindViewById<Button>(Resource.Id.files_pick_folder)!;
+        _filesGrantPermissions = page.FindViewById<Button>(Resource.Id.files_grant_permissions)!;
         _filesStatus = page.FindViewById<TextView>(Resource.Id.files_status)!;
+        _filesFileProgressLabel = page.FindViewById<TextView>(Resource.Id.files_file_progress_label)!;
+        _filesFileProgressBar = page.FindViewById<ProgressBar>(Resource.Id.files_file_progress_bar)!;
+        _filesTotalProgressLabel = page.FindViewById<TextView>(Resource.Id.files_total_progress_label)!;
+        _filesTotalProgressBar = page.FindViewById<ProgressBar>(Resource.Id.files_total_progress_bar)!;
+        _filesCancelSend = page.FindViewById<Button>(Resource.Id.files_cancel_send)!;
         _sendFiles = page.FindViewById<Button>(Resource.Id.files_sent)!;
         _record = page.FindViewById<Button>(Resource.Id.files_record)!;
         _capture = page.FindViewById<Button>(Resource.Id.files_capture)!;
         _phoneAudioState = page.FindViewById<TextView>(Resource.Id.files_phone_audio)!;
         _internalAudioState = page.FindViewById<TextView>(Resource.Id.files_internal_audio)!;
+
+        NLAndroidUIVisual.Button(_filesPickFolder, true);
+        NLAndroidUIVisual.Button(_filesGrantPermissions);
+        NLAndroidUIVisual.Button(_filesCancelSend);
+        Color accentColor = Color.ParseColor(Palette.Accent);
+        _filesFileProgressBar.ProgressTintList = Android.Content.Res.ColorStateList.ValueOf(accentColor);
+        _filesTotalProgressBar.ProgressTintList = Android.Content.Res.ColorStateList.ValueOf(accentColor);
+
+        _filesPickFolder.Click += (_, _) => OpenFilesFolderPicker();
+        _filesGrantPermissions.Click += (_, _) => RequestFilesTabPermissions();
+        _filesCancelSend.Click += (_, _) => _service?.CancelBackgroundFileTransfer();
         BindAsync(page.FindViewById<Button>(Resource.Id.files_received)!, OpenFilesAsync, true);
         BindAsync(_sendFiles, () => { StartActivity(new Intent(this, typeof(NLAndroidUIShareActivity))); return Task.CompletedTask; });
         BindAsync(_record, () => SendAsync(_snapshot?.Media?.Recording == true ? "stopRecording" : "startRecording"), true);
         BindAsync(_capture, () => SendAsync("capture"));
+        RefreshFilesTabUi(null);
         return page;
+    }
+
+    private void OpenFilesFolderPicker()
+    {
+        try
+        {
+            var intent = new Intent(Intent.ActionOpenDocumentTree)
+                .AddFlags(ActivityFlags.GrantReadUriPermission |
+                          ActivityFlags.GrantWriteUriPermission |
+                          ActivityFlags.GrantPersistableUriPermission |
+                          ActivityFlags.GrantPrefixUriPermission);
+            StartActivityForResult(intent, FilesFolderTreeRequest);
+        }
+        catch (Exception ex)
+        {
+            _filesFolderState.Text = "No se pudo abrir el selector de carpeta: " + ex.Message;
+        }
+    }
+
+    private void RequestFilesTabPermissions()
+    {
+        var missing = new List<string>();
+        if (OperatingSystem.IsAndroidVersionAtLeast(33) &&
+            CheckSelfPermission(Android.Manifest.Permission.PostNotifications) != Permission.Granted)
+            missing.Add(Android.Manifest.Permission.PostNotifications);
+        if (CheckSelfPermission(Android.Manifest.Permission.RecordAudio) != Permission.Granted)
+            missing.Add(Android.Manifest.Permission.RecordAudio);
+
+        if (missing.Count > 0)
+        {
+            try
+            {
+                RequestPermissions(missing.ToArray(), FilesPermissionsRequest);
+            }
+            catch (Exception ex)
+            {
+                _filesPermissionsState.Text = "No se pudieron solicitar permisos: " + ex.Message;
+            }
+            return;
+        }
+
+        RefreshFilesTabUi(_snapshot);
+        RefreshAndroidFeaturesConfigUi();
+        if (!NLAndroidStorageNovoraFolder.TryGet(this, out _))
+            OpenFilesFolderPicker();
+        else
+            _status.Text = "Permisos de archivos y notificaciones ya concedidos.";
+    }
+
+    private void RefreshAndroidFeaturesConfigUi()
+    {
+        if (_cfgAccessibilityState is null) return;
+        bool acc = NLAndroidControlAccessibilityService.IsEnabled(this);
+        _cfgAccessibilityState.Text = acc ? "Activo" : "Inactivo (requerido para control remoto)";
+
+        bool notif = !OperatingSystem.IsAndroidVersionAtLeast(33) ||
+            CheckSelfPermission(Android.Manifest.Permission.PostNotifications) == Permission.Granted;
+        bool audio = CheckSelfPermission(Android.Manifest.Permission.RecordAudio) == Permission.Granted;
+        _cfgPermissionsState.Text = (notif, audio) switch
+        {
+            (true, true) => "Concedidos (notificaciones y audio)",
+            (false, true) => "Falta permiso de notificaciones",
+            (true, false) => "Falta permiso de audio",
+            _ => "Faltan notificaciones y audio"
+        };
+
+        var pm = GetSystemService(PowerService) as Android.OS.PowerManager;
+        bool ignoringBattery = pm?.IsIgnoringBatteryOptimizations(PackageName) == true;
+        _cfgBatteryState.Text = ignoringBattery ? "Sin restricciones" : "Optimización activa (puede cerrar el túnel)";
+
+        bool hasFolder = NLAndroidStorageNovoraFolder.TryGet(this, out _);
+        _cfgFolderState.Text = hasFolder
+            ? NLAndroidStorageNovoraFolder.GetDisplayName(this)
+            : "No seleccionada";
+    }
+
+    private void OpenAndroidSettings(string action)
+    {
+        try
+        {
+            StartActivity(new Intent(action).AddFlags(ActivityFlags.NewTask));
+        }
+        catch (Exception ex)
+        {
+            _status.Text = "No se pudo abrir la configuración de Android: " + ex.Message;
+        }
+    }
+
+    private void RequestIgnoreBatteryOptimizations()
+    {
+        try
+        {
+            var intent = new Intent(Android.Provider.Settings.ActionRequestIgnoreBatteryOptimizations);
+            intent.SetData(Android.Net.Uri.Parse("package:" + PackageName));
+            StartActivity(intent);
+        }
+        catch
+        {
+            OpenAndroidSettings(Android.Provider.Settings.ActionIgnoreBatteryOptimizationSettings);
+        }
+    }
+
+    private void RefreshFilesTabUi(NLControlSnapshot? snapshot)
+    {
+        if (_filesFolderState is null) return;
+        bool hasFolder = NLAndroidStorageNovoraFolder.TryGet(this, out _);
+        _filesFolderState.Text = hasFolder
+            ? $"Carpeta receptora autorizada: {NLAndroidStorageNovoraFolder.GetDisplayName(this)}"
+            : "Sin carpeta receptora autorizada. Pulsa «Elegir carpeta» para recibir archivos desde PC.";
+        _filesFolderState.SetTextColor(Color.ParseColor(hasFolder ? Palette.Success : Palette.Warning));
+
+        bool notifOk = !OperatingSystem.IsAndroidVersionAtLeast(33) ||
+            CheckSelfPermission(Android.Manifest.Permission.PostNotifications) == Permission.Granted;
+        bool audioOk = CheckSelfPermission(Android.Manifest.Permission.RecordAudio) == Permission.Granted;
+        _filesPermissionsState.Text =
+            $"Carpeta SAF: {(hasFolder ? "Autorizada" : "Pendiente")} · " +
+            $"Notificaciones 2.º plano: {(notifOk ? "Concedido" : "Pendiente")} · " +
+            $"Audio/Mic: {(audioOk ? "Concedido" : "Pendiente")}";
+        _filesPermissionsState.SetTextColor(Color.ParseColor(hasFolder && notifOk ? Palette.Text : Palette.Muted));
+
+        bool sending = _service?.TransferInProgress == true;
+        int filePct = _service?.FileProgressPercent ?? 0;
+        int totalPct = _service?.TotalProgressPercent ?? 0;
+        string currentName = _service?.CurrentTransferFileName ?? "";
+        int doneCount = _service?.FileTransferCompleted ?? 0;
+        int totalCount = _service?.FileTransferTotal ?? 0;
+        _filesFileProgressBar.Progress = Math.Clamp(filePct, 0, 100);
+        _filesTotalProgressBar.Progress = Math.Clamp(totalPct, 0, 100);
+        _filesFileProgressLabel.Text = string.IsNullOrWhiteSpace(currentName)
+            ? $"Archivo actual: {filePct}%"
+            : $"Archivo actual ({currentName}): {filePct}%";
+        _filesTotalProgressLabel.Text = totalCount > 0
+            ? $"Total ({doneCount}/{totalCount} archivos): {totalPct}%"
+            : $"Total de archivos: {totalPct}%";
+        _filesCancelSend.Enabled = sending;
+        if (sending || !string.IsNullOrWhiteSpace(_service?.FileTransferMessage))
+            _filesStatus.Text = _service!.FileTransferMessage;
+        else
+            _filesStatus.Text = snapshot?.FileSharing == true
+                ? (hasFolder
+                    ? "Canal FILES V2 conectado y carpeta lista para recibir/enviar."
+                    : "Canal FILES V2 conectado, pero falta elegir la carpeta receptora arriba.")
+                : "Transferencia lista al conectar VisionEngine con NOVORA PC.";
     }
 
     private ScrollView CreateEnginesPage(FrameLayout host)
@@ -766,18 +1083,20 @@ public sealed class NLAndroidUIActivity : Activity
     private void BindStandardHeader(View page)
     {
         string version = PackageManager?.GetPackageInfo(PackageName!, PackageInfoFlags.MatchAll)?.VersionName ?? "desconocida";
-        page.FindViewById<TextView>(Resource.Id.header_product)!.Text = $"ANDROID · LINK Control · v{version}";
+        var product = page.FindViewById<TextView>(Resource.Id.header_product)!;
+        product.Text = $"ANDROID · LINK Control · v{version}";
+        product.Gravity = GravityFlags.CenterHorizontal;
         var state = page.FindViewById<TextView>(Resource.Id.header_state)!;
+        state.Gravity = GravityFlags.CenterHorizontal;
         _headerStates.Add(state);
         var theme = page.FindViewById<Button>(Resource.Id.header_theme)!;
-        theme.Visibility = ViewStates.Gone;
+        StyleThemeBrandPill(theme);
+        theme.Click += (_, _) => { NLAndroidUITheme.Toggle(this); Recreate(); };
         var brand = page.FindViewById<ImageView>(Resource.Id.header_logo)!;
-        brand.SetImageResource(Resource.Drawable.link_control_emblem);
-        brand.SetColorFilter(NLAndroidUITheme.IsDark(this) ? Color.White : Color.Black);
-        brand.SetBackgroundColor(Color.ParseColor(Palette.Background));
-        brand.ContentDescription = "Cambiar tema DARK/LIGHT";
-        brand.Focusable = true;
-        brand.Click += (_, _) => { NLAndroidUITheme.Toggle(this); Recreate(); };
+        brand.SetImageResource(Resource.Drawable.novora_brand);
+        brand.SetColorFilter(NLAndroidUITheme.IsDark(this) ? Color.White : Color.ParseColor("#0F172A"));
+        brand.SetBackgroundColor(Color.Transparent);
+        brand.ContentDescription = "NOVORA-LINK";
     }
 
     private static string LocalDeviceName()
@@ -1105,7 +1424,11 @@ public sealed class NLAndroidUIActivity : Activity
     protected override void OnResume()
     {
         base.OnResume();
+        ResumeUpdateLINKInstall();
+        _ = CheckUpdateLINKGitHubAsync(manual: false);
         RenderLinkMonitor();
+        RefreshFilesTabUi(_snapshot);
+        RefreshAndroidFeaturesConfigUi();
         _automaticUsbResumed = true;
         _pendingUsbBootstrap ??= NLAndroidServiceUsbBootstrap.Take();
         if (_pendingUsbBootstrap is not null && _service is not null) _ = ResolveInitialRouteAsync();
@@ -1227,6 +1550,7 @@ public sealed class NLAndroidUIActivity : Activity
         if (state.Phase == NLControlSessionPhase.Connected && state.Snapshot is { } snapshot)
         {
             ApplyState(snapshot);
+            RenderUpdateLINK(snapshot);
             if (previousPhase != NLControlSessionPhase.Connected && _connectionPage.Visibility == ViewStates.Visible) ShowPage(_returnToSettings ? _settingsPage : _dashboardPage);
             _returnToSettings = false;
             if (_requestedPage is { } requested) {
@@ -1242,6 +1566,7 @@ public sealed class NLAndroidUIActivity : Activity
         else
         {
             _snapshot = null;
+            RenderUpdateLINK(null);
             EnableActions(false);
             _current.Text = "Sin sesión confirmada. Prepara un nuevo enlace USB o LAN en HOME de PC.";
             UpdateVisualSummary(null);
@@ -1253,6 +1578,23 @@ public sealed class NLAndroidUIActivity : Activity
     protected override void OnActivityResult(int requestCode, Result resultCode, Intent? data)
     {
         base.OnActivityResult(requestCode, resultCode, data);
+        if (requestCode == FilesFolderTreeRequest)
+        {
+            if (resultCode == Result.Ok && data?.Data is { } tree)
+            {
+                try
+                {
+                    NLAndroidStorageNovoraFolder.Save(this, tree, data.Flags);
+                    RefreshFilesTabUi(_snapshot);
+                    _status.Text = $"Carpeta receptora guardada: {NLAndroidStorageNovoraFolder.GetDisplayName(this)}";
+                }
+                catch (Exception ex)
+                {
+                    _filesFolderState.Text = "No se pudo guardar la carpeta receptora: " + ex.Message;
+                }
+            }
+            return;
+        }
         if (requestCode == VpnRequest)
         {
             _vpnApproved = resultCode == Result.Ok;
@@ -1337,7 +1679,7 @@ public sealed class NLAndroidUIActivity : Activity
             var reply = await _service.Session.SendAsync("link.speedtest");
             if (!ValidLinkTestUrl(reply, out var url))
             {
-                _linkInternetTestState.Text = reply.Message;
+                _linkInternetTestState.Text = MessageOrFallback(reply.Message, "No se pudo preparar la prueba de Internet.");
                 return;
             }
             NOVORA.AndroidVpn.NLAndroidVpnService.StartMonitor(this);
@@ -1363,7 +1705,7 @@ public sealed class NLAndroidUIActivity : Activity
             var reply = await _service.Session.SendAsync("link.speedtest");
             if (!ValidLinkTestUrl(reply, out var url))
             {
-                _linkTunnelTestState.Text = reply.Message;
+                _linkTunnelTestState.Text = MessageOrFallback(reply.Message, "No se pudo preparar la prueba del túnel.");
                 return;
             }
             NOVORA.AndroidVpn.NLAndroidVpnService.StartMonitor(this);
@@ -1438,9 +1780,13 @@ public sealed class NLAndroidUIActivity : Activity
     }
     private void BuildTabs(LinearLayout root)
     {
-        var home = TabButton("Inicio", Android.Resource.Drawable.IcMenuView, () => ShowPage(_dashboardPage));
-        _tabHome = home;
-        root.AddView(home, new LinearLayout.LayoutParams(-1, Dp(56)));
+        _tabExIn = TabButton("ExIn", Android.Resource.Drawable.IcMenuCompass, () => ShowPage(_exInPage));
+        _tabEngines = TabButton("MOTORES", Android.Resource.Drawable.IcMenuSlideshow, () => ShowPage(_enginesPage));
+        _tabHome = TabButton("INICIO", Resource.Drawable.link_control_emblem, () => ShowPage(_dashboardPage));
+        _tabFiles = TabButton("ARCHIVOS", Android.Resource.Drawable.IcMenuSave, () => { RefreshFilesTabUi(_snapshot); ShowPage(_filesPage); });
+        _tabSettings = TabButton("CONFIG", Android.Resource.Drawable.IcMenuPreferences, () => { RefreshAndroidFeaturesConfigUi(); ShowPage(_settingsPage); });
+        foreach (var tab in new[] { _tabExIn, _tabEngines, _tabHome, _tabFiles, _tabSettings })
+            root.AddView(tab, new LinearLayout.LayoutParams(0, Dp(62), 1));
     }
     private Button TabButton(string text, int icon, Action action)
     {
@@ -1450,14 +1796,22 @@ public sealed class NLAndroidUIActivity : Activity
     {
         if (_tabHome is null) return;
         SetTabState(_tabHome, ReferenceEquals(page, _dashboardPage) || ReferenceEquals(page, _connectionPage));
-
+        if (_tabExIn is not null) SetTabState(_tabExIn, ReferenceEquals(page, _exInPage));
+        if (_tabEngines is not null) SetTabState(_tabEngines, ReferenceEquals(page, _enginesPage));
+        if (_tabFiles is not null) SetTabState(_tabFiles, ReferenceEquals(page, _filesPage));
+        if (_tabSettings is not null) SetTabState(_tabSettings, ReferenceEquals(page, _settingsPage));
     }
     private void SetTabState(Button tab, bool selected)
     {
         tab.Selected = selected;
-        tab.SetTextColor(Color.ParseColor(selected ? Palette.Accent : Palette.Muted));
-        tab.SetBackgroundColor(Color.Transparent);
-        var tint = selected ? Palette.Accent : Palette.Muted;
+        bool isDark = NLAndroidUITheme.IsDark(this);
+        string textColor = selected ? (isDark ? "#FFFFFF" : "#0F172A") : Palette.Muted;
+        tab.SetTextColor(Color.ParseColor(textColor));
+        tab.Background = selected
+            ? NLAndroidUIVisual.Surface(this, isDark ? "#232D33" : "#E5EBF5", isDark ? "#E2E8F0" : "#475569", 10)
+            : null;
+        if (!selected) tab.SetBackgroundColor(Color.Transparent);
+        var tint = selected ? (isDark ? "#FFFFFF" : "#0F172A") : Palette.Muted;
         var drawables = tab.GetCompoundDrawables();
         foreach (var drawable in drawables)
             drawable?.SetTint(Color.ParseColor(tint));
@@ -1631,6 +1985,13 @@ public sealed class NLAndroidUIActivity : Activity
             _ = CompleteVideoProjectionAsync();
             return;
         }
+        if (requestCode == FilesPermissionsRequest)
+        {
+            RefreshFilesTabUi(_snapshot);
+            if (!NLAndroidStorageNovoraFolder.TryGet(this, out _))
+                OpenFilesFolderPicker();
+            return;
+        }
         if (requestCode != NotificationPermissionRequest) return;
         var pending = _pendingConnect;
         _pendingConnect = null;
@@ -1644,10 +2005,15 @@ public sealed class NLAndroidUIActivity : Activity
         catch (Exception ex)
         {
             // InvalidOperationException carries the operator-facing instruction (e.g. "Pulsa Preparar control USB en PC…").
-            if (_active) _status.Text = ex is InvalidOperationException ? ex.Message
-                : _service?.Session.Current.Message ?? "No se pudo iniciar la conexión. Prepara un nuevo enlace en HOME de PC.";
+            if (_active) _status.Text = MessageOrFallback(
+                ex is InvalidOperationException ? ex.Message : _service?.Session.Current.Message,
+                "No se pudo iniciar la conexión. Prepara un nuevo enlace en HOME de PC.");
         }
     }
+
+    // A PC or exception may carry an empty message; never surface a blank status to the user.
+    private static string MessageOrFallback(string? message, string fallback) =>
+        string.IsNullOrWhiteSpace(message) ? fallback : message;
 
     private static string SafePeerName(string name)
     {
@@ -1750,7 +2116,21 @@ public sealed class NLAndroidUIActivity : Activity
         {
             foreach (var stage in new[] { _welcomeStage, _choiceStage, _motorsStage }) stage.Visibility = ViewStates.Gone;
         }
-        else RenderWelcomeFlow();
+        else
+        {
+            bool backToChoices = _lanCodeFromRouteButton &&
+                _service?.Session.Current.Phase != NLControlSessionPhase.Connected;
+            _lanCodeFromRouteButton = false;
+            if (backToChoices)
+            {
+                _showingRouteChoices = true;
+                _chooseUsb.Enabled = true;
+                _chooseLan.Enabled = true;
+                ShowWelcomeStage(_choiceStage);
+                UpdateWelcomeChooseRoute();
+            }
+            else RenderWelcomeFlow();
+        }
         if (show)
         {
             _lanCodeEntry.RequestFocus();
@@ -1945,7 +2325,7 @@ public sealed class NLAndroidUIActivity : Activity
                 if (!_active || !ReferenceEquals(service, _service) || generation != service.Session.Current.Generation) return;
                 try { await service.RememberCurrentPcAsync(); if (_active) { RenderSession(); _status.Text = "PC guardada. Para LAN, usa Conectar PC guardada; para USB, prepara el enlace en NOVORA PC."; } }
                 catch (Exception ex) when (ex is InvalidOperationException or System.IO.InvalidDataException)
-                { if (_active) _status.Text = ex.Message; }
+                { if (_active) _status.Text = MessageOrFallback(ex.Message, "No se guardó la autorización. Revisa la sesión."); }
                 catch (Exception) { if (_active) _status.Text = "No se guardó la autorización. Revisa la sesión; si PC registró el teléfono, puedes revocarlo desde HOME."; }
             })!.Show();
         return Task.CompletedTask;
@@ -2013,7 +2393,7 @@ public sealed class NLAndroidUIActivity : Activity
     {
         if (_snapshot is not null && snapshot.Revision < _snapshot.Revision) return;
         _snapshot = snapshot;
-        _current.Text = $"{snapshot.PcName}\nNOVORA-LINK {snapshot.PcVersion}\nConectado por {_service?.Session.Current.Transport}";
+        _current.Text = $"{snapshot.PcName}\nNOVORA-LINK {snapshot.PcVersion}\nConectado por {NLAndroidRouteLabel.Display(_service?.Session.Current.Transport, this)}";
         if (snapshot.Engines is { } target) _current.Text += "\nTeléfono: " + target.DeviceName;
         _engineState.Text = snapshot.Engines is { } engines
             ? engines.LinkMessage
@@ -2110,9 +2490,7 @@ public sealed class NLAndroidUIActivity : Activity
             _internalAudioState.Text = snapshot!.ActiveAudioOutput;
             _internalAudioState.SetTextColor(Color.ParseColor(Palette.Success));
         }
-        _filesStatus.Text = snapshot?.FileSharing == true
-            ? "Transferencia disponible. Abre Recibidos o Enviados para consultar contenido real."
-            : "Transferencia no disponible hasta conectar con NOVORA PC.";
+        RefreshFilesTabUi(snapshot);
         UpdateEngineTelemetry(snapshot);
         UpdateFlightSummary(snapshot, usb, video, link, exin);
         UpdateExIn(snapshot?.ExIn);
@@ -2188,7 +2566,7 @@ public sealed class NLAndroidUIActivity : Activity
         {
             bool running = snapshot?.Engines?.LinkRunning == true;
             bool transportReady = connected && snapshot?.Engines?.LinkCanStart == true;
-            string transport = usb ? "USB" : "LAN cifrada";
+            string transport = usb ? NLAndroidRouteLabel.Display("USB", this) : "LAN cifrada";
             _flightSummary.Text = running
                 ? "Internet por PC está activo en este teléfono."
                 : transportReady
@@ -2348,7 +2726,7 @@ public sealed class NLAndroidUIActivity : Activity
                     if (!_active || !ReferenceEquals(service, _service) || service.Session.Current.Generation != generation) return;
                     if (!reply.Success)
                     {
-                        _status.Text = reply.Message;
+                        _status.Text = MessageOrFallback(reply.Message, "No se pudo reiniciar VisionEngine.");
                         return;
                     }
                     if (reply.Snapshot is { } snapshot) ApplyState(snapshot);
@@ -2468,7 +2846,7 @@ public sealed class NLAndroidUIActivity : Activity
                 playbackAudioAvailable ? null : NLControlProtocol.VideoOnlyCapture);
             if (!reply.Success || string.IsNullOrWhiteSpace(reply.Value))
             {
-                _status.Text = reply.Message;
+                _status.Text = MessageOrFallback(reply.Message, "La PC no confirmó el inicio de VisionEngine.");
                 return;
             }
             lanPrepared = lan;
@@ -2516,7 +2894,8 @@ public sealed class NLAndroidUIActivity : Activity
             return Task.CompletedTask;
         _vpnGeneration = _service.Session.Current.Generation;
         _vpnRevision = _snapshot!.Revision;
-        string transport = _service.Session.Current.Transport;
+        string transport = _service.Session.Current.Transport == "USB"
+            ? NLAndroidRouteLabel.Display("USB", this) : _service.Session.Current.Transport;
         new AlertDialog.Builder(this)!.SetTitle($"Internet de PC por {transport}")!
             .SetMessage($"NOVORA enviará el tráfico IPv4 del teléfono por {transport} hacia la conexión de esta PC. Android pedirá permiso para crear una VPN; otra VPN activa puede ser sustituida. Detener LinkEngine cerrará este túnel.")!
             .SetNegativeButton("Cancelar", (_, _) => { _vpnGeneration = -1; })!
@@ -2553,7 +2932,7 @@ public sealed class NLAndroidUIActivity : Activity
         try
         {
             var reply = await service.StartInternetAsync(generation);
-            if (_active && ReferenceEquals(service, _service)) _status.Text = reply.Message;
+            if (_active && ReferenceEquals(service, _service)) _status.Text = MessageOrFallback(reply.Message, "LinkEngine iniciado.");
         }
         catch (Exception) { if (_active && ReferenceEquals(service, _service)) _status.Text = "No se pudo iniciar Internet por USB o LAN. Revisa LinkEngine en PC."; }
     }
@@ -2600,7 +2979,8 @@ public sealed class NLAndroidUIActivity : Activity
                 return;
             if (reply.Success) _drafts.Clear();
             if (reply.Snapshot is { } snapshot) ApplyState(snapshot);
-            _settingsStatus.Text = reply.Message;
+            _settingsStatus.Text = MessageOrFallback(reply.Message,
+                reply.Success ? "Ajustes guardados." : "La PC no aceptó los ajustes.");
             if (reply.Success)
             {
                 _status.Text = "Cambios guardados. Inicia VisionEngine cuando estés listo.";
@@ -2629,7 +3009,8 @@ public sealed class NLAndroidUIActivity : Activity
                 NLAndroidVideoService.Stop(this);
                 if (service.Session.Current.Transport == "LAN") NLAndroidServiceVeLanCapture.Stop(this);
             }
-            if (_active && ReferenceEquals(_service, service)) _status.Text = reply.Message;
+            if (_active && ReferenceEquals(_service, service)) _status.Text = MessageOrFallback(reply.Message,
+                reply.Success ? "Orden procesada." : "La PC rechazó la orden.");
         }
         catch (Exception)
         {

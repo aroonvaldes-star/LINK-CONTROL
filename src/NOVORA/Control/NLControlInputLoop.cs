@@ -97,9 +97,11 @@ public static class NLControlInputLoop
             }
             catch (Exception ex) { pending.Writer.TryComplete(ex); }
         }
+        // The reader is owned by this method so that every exit path, including a send
+        // failure, waits for it before the caller can dispose the stream.
+        Task reader = ReadAheadAsync();
         async Task ReadCommandsAsync()
         {
-            Task reader = ReadAheadAsync();
             while (!lifetime.IsCancellationRequested)
             {
                 // WaitToReadAsync rethrows the reader's own failure (EOF, invalid frame).
@@ -146,7 +148,7 @@ public static class NLControlInputLoop
         finally
         {
             lifetime.Cancel();
-            try { await Task.WhenAll(commands, telemetry).ConfigureAwait(false); }
+            try { await Task.WhenAll(commands, telemetry, reader).ConfigureAwait(false); }
             catch (Exception) { /* The original completion or failure is propagated above. */ }
         }
     }

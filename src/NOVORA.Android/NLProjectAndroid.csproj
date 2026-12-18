@@ -6,9 +6,9 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>NOVORA.AndroidApp</RootNamespace>
-    <ApplicationId>com.novora.appcontrol</ApplicationId>
-    <ApplicationVersion>113</ApplicationVersion>
-    <ApplicationDisplayVersion>1.4.113</ApplicationDisplayVersion>
+    <ApplicationId>com.linkcontrol.novora</ApplicationId>
+    <ApplicationVersion>130</ApplicationVersion>
+    <ApplicationDisplayVersion>1.4.130</ApplicationDisplayVersion>
     <ApplicationTitle>LINK Control</ApplicationTitle>
     <AndroidManifest>Properties\NLPropertiesAndroidManifest.xml</AndroidManifest>
     <AndroidPackageFormats>apk</AndroidPackageFormats>
@@ -24,6 +24,7 @@
 
     <Compile Include="..\NOVORA\Control\NLControlProtocol.cs" Link="Control\NLControlProtocol.cs" />
     <Compile Include="..\NOVORA\Control\NLControlCapturePolicy.cs" Link="Control\NLControlCapturePolicy.cs" />
+    <Compile Include="..\NOVORA\Control\NLControlMobileData.cs" Link="Control\NLControlMobileData.cs" />
     <Compile Include="..\NOVORA\Control\NLControlNetworkPolicy.cs" Link="Control\NLControlNetworkPolicy.cs" />
     <Compile Include="..\NOVORA\Control\NLControlNetworkAllocation.cs" Link="Control\NLControlNetworkAllocation.cs" />
     <Compile Include="..\NOVORA\Network\NLNetworkBudget.cs" Link="Network\NLNetworkBudget.cs" />
@@ -45,8 +46,12 @@
   </ItemGroup>
   <Target Name="NovoraRequireExplicitPackaging" BeforeTargets="_CreateBaseApk;_BuildApkEmbed;_BuildApkFastDev;SignAndroidPackage">
   </Target>
+  <Target Name="LinkControlNameSignedApk" AfterTargets="SignAndroidPackage" Condition="Exists('$(ApkFileSigned)')">
+    <Copy SourceFiles="$(ApkFileSigned)" DestinationFiles="$(OutDir)LinkControl.apk" />
+  </Target>
   <ItemGroup><Compile Include="..\NOVORA\Control\NLControlLanInvitation.cs" Link="Control\NLControlLanInvitation.cs" /></ItemGroup>
   <ItemGroup><Compile Include="..\NOVORA\Control\NLControlLanDiscovery.cs" Link="Control\NLControlLanDiscovery.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="..\NOVORA\Control\NLControlLanPeerGuard.cs" Link="Control\NLControlLanPeerGuard.cs" /></ItemGroup>
   <ItemGroup><Compile Include="..\NOVORA\Control\NLControlLanCodeHandoff.cs" Link="Control\NLControlLanCodeHandoff.cs" /></ItemGroup>
   <ItemGroup><Compile Include="..\NOVORA\Control\NLControlSession.cs" Link="Control\NLControlSession.cs" /></ItemGroup>
   <ItemGroup>

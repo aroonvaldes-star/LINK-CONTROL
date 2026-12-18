@@ -9,13 +9,14 @@ using Android.Provider;
 
 namespace NOVORA.AndroidVideo;
 
-[Service(Name = "com.novora.appcontrol.ControlAccessibilityService", Exported = true,
+[Service(Name = "com.linkcontrol.novora.ControlAccessibilityService", Exported = true,
     Permission = "android.permission.BIND_ACCESSIBILITY_SERVICE")]
 [IntentFilter(["android.accessibilityservice.AccessibilityService"])]
 [MetaData("android.accessibilityservice", Resource = "@xml/novora_accessibility")]
 public sealed class NLAndroidControlAccessibilityService : AccessibilityService
 {
     private static readonly object Gate = new();
+    private static readonly Handler MainHandler = new(Looper.MainLooper!);
     private static WeakReference<NLAndroidControlAccessibilityService>? _current;
     private readonly Dictionary<ulong, PointerGesture> _pointers = [];
 
@@ -52,11 +53,22 @@ public sealed class NLAndroidControlAccessibilityService : AccessibilityService
     public static async Task<NLControlInputResponse?> ExecuteWithResponseAsync(
         NLControlInputCommand command, CancellationToken cancellationToken)
     {
+        if (command.Type is 12 or 13 or 14)
+        {
+            return new NLControlInputResponse(
+                NLControlInputResponse.InputErrorType,
+                Text: "ExInEngine requiere conexión ADB (USB o Wi-Fi ADB); Accesibilidad Android no soporta UHID.");
+        }
+
         NLAndroidControlAccessibilityService service;
         lock (Gate)
         {
             if (_current is null || !_current.TryGetTarget(out service!))
-                throw new InvalidOperationException("Activa Control de NOVORA en Accesibilidad de Android.");
+            {
+                return new NLControlInputResponse(
+                    NLControlInputResponse.InputErrorType,
+                    Text: "Activa Control de NOVORA en Accesibilidad de Android.");
+            }
         }
 
         if (command.Type == 8)
@@ -90,11 +102,12 @@ public sealed class NLAndroidControlAccessibilityService : AccessibilityService
             .Any(value => string.Equals(value, component, StringComparison.OrdinalIgnoreCase)) == true;
     }
 
-    private Task ExecuteOnMainAsync(NLControlInputCommand command, CancellationToken cancellationToken)
+    private async Task ExecuteOnMainAsync(NLControlInputCommand command, CancellationToken cancellationToken)
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        cancellationToken.Register(() => completion.TrySetCanceled(cancellationToken));
-        new Handler(Looper.MainLooper!).Post(() =>
+        await using CancellationTokenRegistration registration =
+            cancellationToken.Register(() => completion.TrySetCanceled(cancellationToken));
+        MainHandler.Post(() =>
         {
             try
             {
@@ -105,33 +118,51 @@ public sealed class NLAndroidControlAccessibilityService : AccessibilityService
                 completion.TrySetException(ex);
             }
         });
-        return completion.Task;
+        await completion.Task.ConfigureAwait(false);
     }
 
-    private Task ResetPointersOnMainAsync(CancellationToken cancellationToken)
+    private async Task ResetPointersOnMainAsync(CancellationToken cancellationToken)
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        cancellationToken.Register(() => completion.TrySetCanceled(cancellationToken));
-        new Handler(Looper.MainLooper!).Post(() =>
+        await using CancellationTokenRegistration registration =
+            cancellationToken.Register(() => completion.TrySetCanceled(cancellationToken));
+        MainHandler.Post(() =>
         {
             ResetPointers();
             completion.TrySetResult();
         });
-        return completion.Task;
+        await completion.Task.ConfigureAwait(false);
     }
 
-    private Task<NLControlInputResponse?> ReadClipboardOnMainAsync(
+    private async Task<NLControlInputResponse?> ReadClipboardOnMainAsync(
         bool copyFocusedSelection, CancellationToken cancellationToken)
     {
         var completion = new TaskCompletionSource<NLControlInputResponse?>(
             TaskCreationOptions.RunContinuationsAsynchronously);
-        cancellationToken.Register(() => completion.TrySetCanceled(cancellationToken));
-        new Handler(Looper.MainLooper!).Post(() =>
+        await using CancellationTokenRegistration registration =
+            cancellationToken.Register(() => completion.TrySetCanceled(cancellationToken));
+        MainHandler.Post(() =>
         {
-            try { completion.TrySetResult(ReadClipboard(copyFocusedSelection)); }
+            try
+            {
+                long? beforeTimestamp = GetClipboardTimestamp();
+                string? selectedText = null;
+                bool copied = copyFocusedSelection && TryCopyFocusedSelection(out selectedText);
+                if (copied)
+                {
+                    // PerformAction(Action.Copy) updates the target app's PrimaryClip asynchronously across IPC.
+                    MainHandler.PostDelayed(() =>
+                    {
+                        try { completion.TrySetResult(ReadClipboardResponse(selectedText, beforeTimestamp, copyAttempted: true)); }
+                        catch (Exception ex) { completion.TrySetException(ex); }
+                    }, 60);
+                    return;
+                }
+                completion.TrySetResult(ReadClipboardResponse(selectedText, beforeTimestamp, copyAttempted: copyFocusedSelection));
+            }
             catch (Exception ex) { completion.TrySetException(ex); }
         });
-        return completion.Task;
+        return await completion.Task.ConfigureAwait(false);
     }
 
     private void ResetPointers()
@@ -174,7 +205,7 @@ public sealed class NLAndroidControlAccessibilityService : AccessibilityService
                 return;
             case 9:
                 SetClipboard(command.Text ?? string.Empty);
-                if (command.Paste) SetFocusedText(command.Text ?? string.Empty);
+                if (command.Paste) PasteOrSetFocusedText(command.Text ?? string.Empty);
                 completion.SetResult();
                 return;
             case 15:
@@ -201,7 +232,10 @@ public sealed class NLAndroidControlAccessibilityService : AccessibilityService
 
     private void ExecuteKey(NLControlInputCommand command)
     {
-        if (command.KeyAction != 1) return;
+        // SDL/AppControl sends both edges. Execute key-down (including repeats), never key-up twice.
+        if (command.KeyAction != 0) return;
+        if (command.Keycode is 57 or 58 or 59 or 60 or 113 or 114 or 117 or 118) return;
+        if (TryExecuteEditingKey(command)) return;
         if (command.Keycode == 67)
         {
             EditFocusedText("\b");
@@ -219,10 +253,18 @@ public sealed class NLAndroidControlAccessibilityService : AccessibilityService
                 throw new InvalidOperationException("El campo activo no aceptó Enter.");
             return;
         }
+        if (command.Keycode == 23)
+        {
+            using AccessibilityNodeInfo? root = RootInActiveWindow;
+            using AccessibilityNodeInfo? focused = root?.FindFocus(NodeFocus.Accessibility) ?? root?.FindFocus(NodeFocus.Input);
+            if (focused is null || !focused.PerformAction(Android.Views.Accessibility.Action.Click))
+                throw new InvalidOperationException("El elemento enfocado no aceptó Seleccionar/Click.");
+            return;
+        }
         GlobalAction? action = command.Keycode switch
         {
             3 => GlobalAction.Home,
-            4 => GlobalAction.Back,
+            4 or 111 => GlobalAction.Back,
             187 => GlobalAction.Recents,
             _ when command.Type == 4 => GlobalAction.Back,
             _ => null
@@ -230,6 +272,57 @@ public sealed class NLAndroidControlAccessibilityService : AccessibilityService
         if (action is null)
             throw new NotSupportedException($"Android no permite inyectar la tecla {command.Keycode} desde Accesibilidad.");
         RequireGlobalAction(action.Value, "tecla global");
+    }
+
+    private bool TryExecuteEditingKey(NLControlInputCommand command)
+    {
+        bool control = (command.MetaState & 0x1000) != 0;
+        bool shift = (command.MetaState & 1) != 0;
+        if (command.Keycode is not (19 or 20 or 21 or 22 or 61 or 92 or 93 or 122 or 123) &&
+            !(control && command.Keycode is 29 or 31 or 50 or 52)) return false;
+        using AccessibilityNodeInfo? root = RootInActiveWindow;
+        using AccessibilityNodeInfo? focused = root?.FindFocus(NodeFocus.Input) ?? root?.FindFocus(NodeFocus.Accessibility);
+        if (focused is null) throw new InvalidOperationException("Android no expuso un elemento enfocado para esta tecla.");
+        if (command.Keycode == 61 || !focused.Editable && command.Keycode is 19 or 20 or 21 or 22)
+        {
+            var direction = command.Keycode switch
+            {
+                19 => Android.Views.FocusSearchDirection.Up,
+                20 => Android.Views.FocusSearchDirection.Down,
+                21 => Android.Views.FocusSearchDirection.Left,
+                22 => Android.Views.FocusSearchDirection.Right,
+                _ => shift ? Android.Views.FocusSearchDirection.Backward : Android.Views.FocusSearchDirection.Forward
+            };
+            using AccessibilityNodeInfo? next = focused.FocusSearch(direction);
+            if (next is null || !next.PerformAction(Android.Views.Accessibility.Action.Focus))
+                throw new InvalidOperationException("La aplicación Android no permite mover el foco en esa dirección.");
+            return true;
+        }
+        if (control && command.Keycode is 31 or 50 or 52)
+        {
+            var action = command.Keycode switch
+            {
+                31 => Android.Views.Accessibility.Action.Copy,
+                50 => Android.Views.Accessibility.Action.Paste,
+                _ => Android.Views.Accessibility.Action.Cut
+            };
+            if (!focused.PerformAction(action)) throw new InvalidOperationException("El campo Android rechazó el atajo de edición.");
+            return true;
+        }
+        string text = NLControlAndroidInput.GetEditableText(focused.Text?.ToString(), focused.HintText?.ToString(), focused.ShowingHintText);
+        (int start, int end) = control && command.Keycode == 29
+            ? (0, text.Length)
+            : NLAndroidKeyboardEditing.Move(text, focused.TextSelectionStart, focused.TextSelectionEnd, command.Keycode, command.MetaState);
+        if (!SetNodeSelection(focused, start, end)) throw new InvalidOperationException("El campo Android rechazó el movimiento del cursor.");
+        return true;
+    }
+
+    private static bool SetNodeSelection(AccessibilityNodeInfo node, int start, int end)
+    {
+        using var arguments = new Bundle();
+        arguments.PutInt(AccessibilityNodeInfo.ActionArgumentSelectionStartInt, start);
+        arguments.PutInt(AccessibilityNodeInfo.ActionArgumentSelectionEndInt, end);
+        return node.PerformAction(Android.Views.Accessibility.Action.SetSelection, arguments);
     }
 
     private void ExecuteTouch(NLControlInputCommand command, TaskCompletionSource completion)
@@ -288,10 +381,15 @@ public sealed class NLAndroidControlAccessibilityService : AccessibilityService
     private void ExecuteScroll(NLControlInputCommand command, TaskCompletionSource completion)
     {
         PointF start = Scale(command);
-        float distance = Math.Max(120, Resources?.DisplayMetrics?.HeightPixels / 4f ?? 300);
-        PointF end = new(start.X, Math.Clamp(start.Y + Math.Sign(command.VerticalScroll) * distance,
-            0, (Resources?.DisplayMetrics?.HeightPixels ?? 1) - 1));
-        DispatchPath(start, end, 140, completion);
+        if (!float.IsFinite(command.HorizontalScroll) || !float.IsFinite(command.VerticalScroll))
+            throw new InvalidDataException("Desplazamiento de touchpad inválido.");
+        var metrics = Resources?.DisplayMetrics ?? throw new InvalidOperationException("Pantalla no disponible.");
+        float distance = Math.Max(120, metrics.HeightPixels / 4f);
+        PointF end = new(
+            Math.Clamp(start.X + Math.Clamp(command.HorizontalScroll, -4, 4) * distance, 0, metrics.WidthPixels - 1),
+            Math.Clamp(start.Y + Math.Clamp(command.VerticalScroll, -4, 4) * distance, 0, metrics.HeightPixels - 1));
+        if (start == end) { completion.SetResult(); return; }
+        DispatchPath(start, end, 80, completion);
     }
 
     private void DispatchPath(PointF start, PointF end, long durationMs, TaskCompletionSource completion)
@@ -346,6 +444,49 @@ public sealed class NLAndroidControlAccessibilityService : AccessibilityService
     }
 
     private void SetFocusedText(string text) => EditFocusedText(text);
+
+    private void PasteOrSetFocusedText(string text)
+    {
+        using AccessibilityNodeInfo? root = RootInActiveWindow;
+        if (root is null) return;
+
+        using AccessibilityNodeInfo? inputFocus = root.FindFocus(NodeFocus.Input);
+        if (TryEditNode(inputFocus, text) || (inputFocus?.PerformAction(Android.Views.Accessibility.Action.Paste) == true))
+            return;
+
+        using AccessibilityNodeInfo? accessibilityFocus = root.FindFocus(NodeFocus.Accessibility);
+        if (TryEditNode(accessibilityFocus, text) || (accessibilityFocus?.PerformAction(Android.Views.Accessibility.Action.Paste) == true))
+            return;
+
+        if (TryEditFocusedDescendant(root, text) || TryPasteFocusedDescendant(root))
+            return;
+    }
+
+    private static bool TryPasteFocusedDescendant(AccessibilityNodeInfo root)
+    {
+        var pending = new Queue<AccessibilityNodeInfo>();
+        for (int index = 0; index < root.ChildCount; index++)
+        {
+            AccessibilityNodeInfo? child = root.GetChild(index);
+            if (child is not null) pending.Enqueue(child);
+        }
+        while (pending.Count > 0)
+        {
+            using AccessibilityNodeInfo node = pending.Dequeue();
+            if ((node.Focused || node.AccessibilityFocused) &&
+                node.PerformAction(Android.Views.Accessibility.Action.Paste))
+            {
+                while (pending.TryDequeue(out AccessibilityNodeInfo? remaining)) remaining.Dispose();
+                return true;
+            }
+            for (int index = 0; index < node.ChildCount; index++)
+            {
+                AccessibilityNodeInfo? child = node.GetChild(index);
+                if (child is not null) pending.Enqueue(child);
+            }
+        }
+        return false;
+    }
 
     private void EditFocusedText(string input)
     {
@@ -420,17 +561,18 @@ public sealed class NLAndroidControlAccessibilityService : AccessibilityService
             node.Text?.ToString(),
             node.HintText?.ToString(),
             node.ShowingHintText);
-        string text = NLControlAndroidInput.EditText(
-            current,
-            node.TextSelectionStart,
-            node.TextSelectionEnd,
-            input);
+        (string text, int caret) = NLAndroidKeyboardEditing.Insert(
+            current, node.TextSelectionStart, node.TextSelectionEnd, input);
 
         using var args = new Bundle();
         args.PutCharSequence(
             AccessibilityNodeInfo.ActionArgumentSetTextCharsequence,
             new Java.Lang.String(text));
-        return node.PerformAction(Android.Views.Accessibility.Action.SetText, args);
+        if (!node.PerformAction(Android.Views.Accessibility.Action.SetText, args)) return false;
+        // ACTION_SET_TEXT moves the cursor to the end. Restore insertion position for subsequent input.
+        if (!SetNodeSelection(node, caret, caret))
+            throw new InvalidOperationException("Android aceptó el texto pero no restauró la posición del cursor.");
+        return true;
     }
 
     private void SetClipboard(string text)
@@ -439,15 +581,76 @@ public sealed class NLAndroidControlAccessibilityService : AccessibilityService
         clipboard.PrimaryClip = ClipData.NewPlainText("NOVORA", text);
     }
 
-    private NLControlInputResponse ReadClipboard(bool copyFocusedSelection)
+    private bool TryCopyFocusedSelection(out string? selectedText)
     {
-        if (copyFocusedSelection)
+        selectedText = null;
+        using AccessibilityNodeInfo? root = RootInActiveWindow;
+        if (root is null) return false;
+
+        using AccessibilityNodeInfo? node = root.FindFocus(NodeFocus.Input) ?? root.FindFocus(NodeFocus.Accessibility);
+        if (node is not null)
         {
-            using AccessibilityNodeInfo? node = RootInActiveWindow?.FindFocus(NodeFocus.Input);
-            node?.PerformAction(Android.Views.Accessibility.Action.Copy);
+            selectedText = ExtractNodeSelectedText(node);
+            if (node.PerformAction(Android.Views.Accessibility.Action.Copy)) return true;
         }
+
+        var pending = new Queue<AccessibilityNodeInfo>();
+        for (int i = 0; i < root.ChildCount; i++)
+            if (root.GetChild(i) is { } child) pending.Enqueue(child);
+        while (pending.Count > 0)
+        {
+            using AccessibilityNodeInfo current = pending.Dequeue();
+            if (current.Focused || current.AccessibilityFocused ||
+                (current.TextSelectionStart >= 0 && current.TextSelectionEnd > current.TextSelectionStart))
+            {
+                selectedText ??= ExtractNodeSelectedText(current);
+                if (current.PerformAction(Android.Views.Accessibility.Action.Copy))
+                {
+                    while (pending.TryDequeue(out AccessibilityNodeInfo? rem)) rem.Dispose();
+                    return true;
+                }
+            }
+            for (int i = 0; i < current.ChildCount; i++)
+                if (current.GetChild(i) is { } child) pending.Enqueue(child);
+        }
+        return false;
+    }
+
+    private static string? ExtractNodeSelectedText(AccessibilityNodeInfo node)
+    {
+        string text = NLControlAndroidInput.GetEditableText(
+            node.Text?.ToString(), node.HintText?.ToString(), node.ShowingHintText);
+        if (string.IsNullOrEmpty(text)) return null;
+        int start = node.TextSelectionStart;
+        int end = node.TextSelectionEnd;
+        if (start >= 0 && end >= 0 && start != end)
+        {
+            int min = Math.Clamp(Math.Min(start, end), 0, text.Length);
+            int max = Math.Clamp(Math.Max(start, end), 0, text.Length);
+            if (max > min) return text[min..max];
+        }
+        return null;
+    }
+
+    private long? GetClipboardTimestamp()
+    {
         var clipboard = (ClipboardManager)GetSystemService(ClipboardService)!;
+        ClipDescription? description = clipboard.PrimaryClipDescription;
+        return description is not null ? description.Timestamp : null;
+    }
+
+    private NLControlInputResponse ReadClipboardResponse(
+        string? fallbackSelection, long? beforeTimestamp, bool copyAttempted)
+    {
+        var clipboard = (ClipboardManager)GetSystemService(ClipboardService)!;
+        long? afterTimestamp = clipboard.PrimaryClipDescription?.Timestamp;
         string text = clipboard.PrimaryClip?.GetItemAt(0)?.CoerceToText(this)?.ToString() ?? string.Empty;
+        bool clipUnchanged = copyAttempted && beforeTimestamp.HasValue && afterTimestamp == beforeTimestamp;
+        if ((string.IsNullOrEmpty(text) || clipUnchanged) && !string.IsNullOrEmpty(fallbackSelection))
+        {
+            SetClipboard(fallbackSelection);
+            text = fallbackSelection;
+        }
         return new NLControlInputResponse(NLControlInputResponse.ClipboardType, Text: text);
     }
 

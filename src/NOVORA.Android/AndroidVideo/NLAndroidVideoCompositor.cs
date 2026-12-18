@@ -60,13 +60,14 @@ internal sealed class NLAndroidVideoCompositor : Java.Lang.Object,
             ?? throw new InvalidOperationException("El compositor no creó la superficie de captura.");
     }
 
-    public Task UpdateSourceAsync(int width, int height, int rotationDegrees,
+    public async Task UpdateSourceAsync(int width, int height, int rotationDegrees,
         CancellationToken cancellationToken)
     {
         if (_disposed)
             throw new ObjectDisposedException(nameof(NLAndroidVideoCompositor));
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        cancellationToken.Register(() => completion.TrySetCanceled(cancellationToken));
+        await using CancellationTokenRegistration registration =
+            cancellationToken.Register(() => completion.TrySetCanceled(cancellationToken));
         _handler!.Post(() =>
         {
             try
@@ -77,7 +78,7 @@ internal sealed class NLAndroidVideoCompositor : Java.Lang.Object,
             }
             catch (Exception ex) { completion.TrySetException(ex); }
         });
-        return completion.Task;
+        await completion.Task.ConfigureAwait(false);
     }
 
     public void OnFrameAvailable(SurfaceTexture? surfaceTexture)
@@ -190,6 +191,10 @@ internal sealed class NLAndroidVideoCompositor : Java.Lang.Object,
                 _display, configs[0], _encoderSurface, surfaceAttributes, 0);
             if (!EGL14.EglMakeCurrent(_display, _eglSurface, _eglSurface, _context))
                 throw new InvalidOperationException("EGL no enlazó la superficie de MediaCodec.");
+            // Never block the compositor behind a busy encoder: with interval 0 the newest
+            // capture replaces one the encoder has not consumed yet, instead of queueing.
+            if (!EGL14.EglSwapInterval(_display, 0))
+                Android.Util.Log.Warn("NOVORA-VE", "EGL no aceptó swap interval 0; se mantiene el predeterminado.");
 
             int[] textures = new int[1];
             GLES20.GlGenTextures(1, textures, 0);

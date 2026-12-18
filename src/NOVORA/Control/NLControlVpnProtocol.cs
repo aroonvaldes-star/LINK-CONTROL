@@ -8,6 +8,37 @@ namespace NOVORA.Control;
 /// <summary>LinkEngine CONTROL framing and NOVORA relay raw IPv4 DATA stream.</summary>
 public static class NLControlVpnProtocol
 {
+    public const string LinkProtocolName = "NOVORA-LINK";
+    public const int LinkProtocolVersion = 2;
+
+    public static bool IsValidSessionToken(string? token) =>
+        token is { Length: 64 } && token.All(Uri.IsHexDigit);
+
+    public static string CreateControlHello(string clientId, string token)
+    {
+        if (string.IsNullOrWhiteSpace(clientId))
+            throw new ArgumentException("El ClientId es obligatorio.", nameof(clientId));
+        if (!IsValidSessionToken(token))
+            throw new ArgumentException("Token de sesión inválido.", nameof(token));
+        return $"{LinkProtocolName}|{LinkProtocolVersion}|HELLO|{clientId.Trim()}|{token}";
+    }
+
+    public static string CreateControlAck() =>
+        $"{LinkProtocolName}|{LinkProtocolVersion}|ACK";
+
+    public static string CreateDataAuthentication(string token)
+    {
+        if (!IsValidSessionToken(token))
+            throw new ArgumentException("Token de sesión inválido.", nameof(token));
+        return $"{LinkProtocolName}|{LinkProtocolVersion}|DATA|{token}";
+    }
+
+    public static string CreateDataAuthenticationAck() =>
+        $"{LinkProtocolName}|{LinkProtocolVersion}|DATA|ACK";
+
+    public static bool IsDataAuthenticationAck(string? payload) =>
+        string.Equals(payload?.Trim(), CreateDataAuthenticationAck(), StringComparison.Ordinal);
+
     public static async Task<uint> ReadRelayIdAsync(Stream stream, CancellationToken token)
     {
         byte[] id = new byte[4];
@@ -41,9 +72,9 @@ public static class NLControlVpnProtocol
             long sent = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeout.CancelAfter(TimeSpan.FromSeconds(4));
-            await WriteControlAsync(stream, FormattableString.Invariant($"NOVORA-LINK|1|HEARTBEAT|{sequence}|{sent}"), timeout.Token);
+            await WriteControlAsync(stream, FormattableString.Invariant($"NOVORA-LINK|{LinkProtocolVersion}|HEARTBEAT|{sequence}|{sent}"), timeout.Token);
             string[] ack = (await ReadControlAsync(stream, timeout.Token)).Split('|');
-            if (ack.Length != 6 || ack[0] != "NOVORA-LINK" || ack[1] != "1" || ack[2] != "HEARTBEAT_ACK" ||
+            if (ack.Length != 6 || ack[0] != LinkProtocolName || ack[1] != LinkProtocolVersion.ToString(CultureInfo.InvariantCulture) || ack[2] != "HEARTBEAT_ACK" ||
                 ack[3] != sequence.ToString(CultureInfo.InvariantCulture) || ack[4] != sent.ToString(CultureInfo.InvariantCulture) ||
                 !long.TryParse(ack[5], NumberStyles.None, CultureInfo.InvariantCulture, out long serverTime) || serverTime <= 0)
                 throw new InvalidDataException("LinkEngine no confirmó el heartbeat.");

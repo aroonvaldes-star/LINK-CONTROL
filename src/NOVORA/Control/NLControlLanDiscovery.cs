@@ -32,6 +32,8 @@ public sealed class NLControlLanDiscovery : IAsyncDisposable
     private readonly IPEndPoint _bind;
     private readonly bool _allowLoopback;
     private readonly bool _persistent;
+    private readonly NLControlLanPeerGuard _peers = new(maxConcurrentPerPeer: 1, maxFailures: 0,
+        maxPeers: 1024, packetBurst: 20, packetRefillPerSecond: 10);
     internal IPEndPoint LocalEndpoint => (IPEndPoint)_udp!.Client.LocalEndPoint!;
     private readonly CancellationTokenSource _stop = new();
     private int _disposed;
@@ -60,6 +62,7 @@ public sealed class NLControlLanDiscovery : IAsyncDisposable
                 try
                 {
                     NLControlLanInvitation.ValidateAddress(received.RemoteEndPoint.Address, _allowLoopback);
+                    if (!_peers.TryAcquirePacket(received.RemoteEndPoint.Address)) continue;
                     var NLControlDiscoveryPacket = JsonSerializer.Deserialize<NLControlDiscoveryPacket>(received.Buffer);
                     if (NLControlDiscoveryPacket?.Protocol != Protocol || NLControlDiscoveryPacket.Peer is not null ||
                         NLControlDiscoveryPacket.Pairing is not null || NLControlDiscoveryPacket.Nonce is not { Length: 32 } ||

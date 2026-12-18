@@ -30,11 +30,12 @@ public sealed record NLControlVeLanOffer(
     int Fps,
     bool MuteDeviceAudio,
     NLControlVeLanEndpoint? Files = null, int FilesWireVersion = 1,
-    long CaptureGeneration = 0, NLControlNetworkCapabilities? CaptureCapabilities = null)
+    long CaptureGeneration = 0, NLControlNetworkCapabilities? CaptureCapabilities = null,
+    string AudioSource = NLControlAudioSource.Output)
 {
     public const int OfferLifetimeSeconds = 120;
-    // PC and Android clocks may differ slightly even on the same Wi-Fi network.
-    private const int ClockSkewSeconds = 5;
+    // PC and Android clocks may differ even on the same Wi-Fi network; a phone 34 s behind rejected every offer at 5 s.
+    private const int ClockSkewSeconds = 60;
 
     public void Validate(DateTimeOffset now, bool allowLoopback = false)
     {
@@ -51,8 +52,12 @@ public sealed record NLControlVeLanOffer(
             throw new InvalidDataException("Oferta VE LAN: caducidad no válida.");
         if (Bitrate <= 0 || MaxSize <= 0 || Fps is < 1 or > 240)
             throw new InvalidDataException("Oferta VE LAN: perfil no válido.");
-        if (FilesWireVersion is not (1 or 2) || CaptureGeneration < 0)
+        // Zero explicitly disables FILES for this offer (for example once the
+        // legacy v1 compatibility window has closed).
+        if (FilesWireVersion is not (0 or 1 or 2) || CaptureGeneration < 0)
             throw new InvalidDataException("Oferta VE LAN: capacidad no válida.");
+        if (!NLControlAudioSource.IsValid(AudioSource))
+            throw new InvalidDataException("Oferta VE LAN: fuente de audio no válida.");
 
         NLControlLanInvitation.ValidateAddress(address, allowLoopback);
         Video.Validate(NLControlVeLanChannel.Video);

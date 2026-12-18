@@ -9,6 +9,9 @@ namespace NOVORA.Control;
 
 public sealed record NLFileTransferResultV2(Guid TransferId, long Length, byte[] Sha256, string? Destination = null);
 
+/// <summary>The peer refused one Begin with a diagnostic. Unlike a protocol failure, the channel stays usable.</summary>
+public sealed class NLFileTransferRejectedV2(string message) : IOException(message);
+
 /// <summary>The provider confines metadata to the selected local root/SAF tree; remote metadata is never an absolute path.</summary>
 public interface INLFileReceiveStorageV2
 {
@@ -130,6 +133,7 @@ public sealed class NLControlFileTransferV2 : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(source);
         if (!source.CanRead) throw new ArgumentException("FILES source is not readable.", nameof(source));
         ct.ThrowIfCancellationRequested();
+        NLFileProtocolTelemetry.RecordCurrentTransfer();
         await StartAsync().ConfigureAwait(false);
         var sender = new Sender(transferId, metadata.Length);
         lock (_gate)
@@ -145,7 +149,7 @@ public sealed class NLControlFileTransferV2 : IAsyncDisposable
             await WriteSenderAsync(new(NLFileFrameKindV2.Begin, transferId, 0, begin), false, linked.Token).ConfigureAwait(false);
             began = true;
             NLFileFrameV2 initial = await ReadReplyAsync(sender, ResponseTimeout, linked.Token).ConfigureAwait(false);
-            if (initial.Kind == NLFileFrameKindV2.Error) { ReceivedTerminal(sender, initial.Kind); throw new IOException("FILES receiver rejected Begin: " + NLControlFileProtocolV2.ReadError(initial)); }
+            if (initial.Kind == NLFileFrameKindV2.Error) { ReceivedTerminal(sender, initial.Kind); throw new NLFileTransferRejectedV2("FILES receiver rejected Begin: " + NLControlFileProtocolV2.ReadError(initial)); }
             if (initial.Kind != NLFileFrameKindV2.Ack || initial.Offset != 0) throw new InvalidDataException("Expected Begin acknowledgement.");
             int credit = ValidateCredit(initial);
             BeginConfirmed?.Invoke(transferId);
@@ -220,6 +224,8 @@ public sealed class NLControlFileTransferV2 : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            // The peer refused this Begin with a diagnostic: nothing was written and the channel is healthy.
+            if (ex is NLFileTransferRejectedV2) throw;
             bool current; lock (_gate) current = !_closed && _sender == sender;
             if (current && began && (ex is BudgetPauseTimeoutException || ex is not (InvalidDataException or TimeoutException)))
             {
@@ -269,7 +275,19 @@ public sealed class NLControlFileTransferV2 : IAsyncDisposable
         Task<NLFileFrameV2> read = sender.Replies.Reader.ReadAsync(wait.Token).AsTask();
         Task deadline = Task.Delay(timeout, _clock, wait.Token);
         Task winner = await Task.WhenAny(read, deadline).ConfigureAwait(false);
-        if (winner != read) { wait.Cancel(); ct.ThrowIfCancellationRequested(); throw new TimeoutException("FILES response/progress deadline exceeded."); }
+        if (winner != read)
+        {
+            wait.Cancel();
+            try
+            {
+                await read.ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+            }
+            ct.ThrowIfCancellationRequested();
+            throw new TimeoutException("FILES response/progress deadline exceeded.");
+        }
         wait.Cancel();
         return await read.ConfigureAwait(false);
     }
@@ -340,9 +358,21 @@ public sealed class NLControlFileTransferV2 : IAsyncDisposable
     {
         if (_receiver is null)
         {
-            if (frame.Kind != NLFileFrameKindV2.Begin || _storage is null) throw new InvalidDataException("No FILES receive owner/provider.");
+            if (frame.Kind != NLFileFrameKindV2.Begin) throw new InvalidDataException("No FILES receive owner/provider.");
+            // A Begin that cannot be accepted is refused with an Error frame; the channel stays open for the next file.
+            if (_storage is null)
+            {
+                _ = QueueResponse(NLControlFileProtocolV2.Error(frame.TransferId, 0,
+                    "El receptor no tiene autorizada una carpeta de recepción."));
+                return;
+            }
             if (_receiveAuthorization is not null && !_receiveAuthorization(frame.TransferId, _generation))
-                throw new InvalidDataException("FILES Begin has no current receive lease.");
+            {
+                _ = QueueResponse(NLControlFileProtocolV2.Error(frame.TransferId, 0,
+                    "No hay turno de recepción vigente para este archivo."));
+                return;
+            }
+            NLFileProtocolTelemetry.RecordCurrentTransfer();
             var receiver = new Receiver(frame.TransferId, NLControlFileProtocolV2.DecodeMetadata(frame.Payload), _stop.Token);
             _receiver = receiver;
             receiver.Worker = Task.Run(() => ReceiveWorkerAsync(receiver));
@@ -372,6 +402,8 @@ public sealed class NLControlFileTransferV2 : IAsyncDisposable
         }
         else if (frame.Kind == NLFileFrameKindV2.Commit)
         {
+            if (_receiveAuthorization is not null && !_receiveAuthorization(frame.TransferId, _generation))
+                throw new InvalidDataException("FILES Commit is no longer authorized.");
             if (frame.Offset != current.Metadata.Length || current.Written != current.Metadata.Length || current.QueuedBytes != 0)
                 throw new InvalidDataException("FILES Commit arrived before all Data were acknowledged.");
         }
@@ -469,9 +501,12 @@ public sealed class NLControlFileTransferV2 : IAsyncDisposable
             lock (_gate)
             {
                 if (_closed || _receiver != receiver) return;
+                string diagnostic = error is NLFileTransferRejectedV2 rejected && !string.IsNullOrWhiteSpace(rejected.Message)
+                    ? rejected.Message
+                    : "FILES storage or integrity failed; partial aborted.";
                 terminal = QueueResponse(cancelled && error is null
                     ? new(NLFileFrameKindV2.Cancelled, receiver.Id, receiver.Written, Array.Empty<byte>())
-                    : NLControlFileProtocolV2.Error(receiver.Id, receiver.Written, "FILES storage or integrity failed; partial aborted."));
+                    : NLControlFileProtocolV2.Error(receiver.Id, receiver.Written, diagnostic));
             }
             await terminal.ConfigureAwait(false);
             lock (_gate) { if (_receiver == receiver) _receiver = null; }

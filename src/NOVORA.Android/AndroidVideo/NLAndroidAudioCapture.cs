@@ -7,51 +7,69 @@ using System.Runtime.Versioning;
 
 namespace NOVORA.AndroidVideo;
 
+/// <summary>
+/// Sends phone audio to the PC as raw PCM 48 kHz stereo. Two sources:
+/// device playback (AudioPlaybackCapture, needs MediaProjection) or the phone microphone
+/// (AudioSource.Mic, needs RECORD_AUDIO). Microphone audio is captured mono because many
+/// phones refuse stereo microphone input, and each sample is duplicated to stereo so the PC
+/// receives the same format in both modes.
+/// </summary>
 [SupportedOSPlatform("android29.0")]
 public sealed class NLAndroidAudioCapture : IAsyncDisposable
 {
     private readonly AudioRecord _record;
     private readonly AudioManager _audioManager;
     private readonly bool _muteLocalPlayback;
+    private readonly bool _microphone;
     private readonly object _volumeGate = new();
     private readonly CancellationTokenSource _stop = new();
     private Task _run = Task.CompletedTask;
     private int? _originalMediaVolume;
 
-    public NLAndroidAudioCapture(Context context, MediaProjection projection, bool muteLocalPlayback)
+    public NLAndroidAudioCapture(Context context, MediaProjection? projection, bool muteLocalPlayback, bool microphone = false)
     {
         ArgumentNullException.ThrowIfNull(context);
-        ArgumentNullException.ThrowIfNull(projection);
         _audioManager = (AudioManager?)context.GetSystemService(Context.AudioService)
             ?? throw new InvalidOperationException("Android no expuso el administrador de audio.");
-        _muteLocalPlayback = muteLocalPlayback;
-        using var captureBuilder = new AudioPlaybackCaptureConfiguration.Builder(projection);
-        captureBuilder.AddMatchingUsage(AudioUsageKind.Media);
-        captureBuilder.AddMatchingUsage(AudioUsageKind.Game);
-        captureBuilder.AddMatchingUsage(AudioUsageKind.Unknown);
-        using AudioPlaybackCaptureConfiguration capture = captureBuilder.Build()
-            ?? throw new InvalidOperationException("Android no creó la configuración de audio.");
+        _microphone = microphone;
+        // The microphone is the sound source itself: muting media playback would silence the room.
+        _muteLocalPlayback = muteLocalPlayback && !microphone;
+        ChannelIn channel = microphone ? ChannelIn.Mono : ChannelIn.Stereo;
         using var formatBuilder = new AudioFormat.Builder();
         formatBuilder.SetEncoding(Encoding.Pcm16bit);
         formatBuilder.SetSampleRate(VEProtocolConstants.RawAudioSampleRateVE);
         // The .NET binding types this integer API as ChannelOut; preserve the
-        // Android CHANNEL_IN_STEREO value required by AudioRecord.
-        formatBuilder.SetChannelMask((ChannelOut)(int)ChannelIn.Stereo);
+        // Android CHANNEL_IN_* value required by AudioRecord.
+        formatBuilder.SetChannelMask((ChannelOut)(int)channel);
         using AudioFormat format = formatBuilder.Build()
             ?? throw new InvalidOperationException("Android no creó el formato de audio.");
         int minimumBufferBytes = AudioRecord.GetMinBufferSize(
             VEProtocolConstants.RawAudioSampleRateVE,
-            ChannelIn.Stereo,
+            channel,
             Encoding.Pcm16bit);
         if (minimumBufferBytes <= 0)
             throw new InvalidOperationException(
-                $"Android no admite PCM16 estéreo a 48 kHz ({minimumBufferBytes}).");
+                $"Android no admite PCM16 {(microphone ? "mono" : "estéreo")} a 48 kHz ({minimumBufferBytes}).");
         using var recordBuilder = new AudioRecord.Builder();
         recordBuilder.SetAudioFormat(format);
         recordBuilder.SetBufferSizeInBytes(Math.Max(
             minimumBufferBytes,
             VEProtocolConstants.RawAudioPacketBytesVE * 4));
-        recordBuilder.SetAudioPlaybackCaptureConfig(capture);
+        if (microphone)
+        {
+            recordBuilder.SetAudioSource(AudioSource.Mic);
+        }
+        else
+        {
+            ArgumentNullException.ThrowIfNull(projection);
+            using var captureBuilder = new AudioPlaybackCaptureConfiguration.Builder(projection);
+            captureBuilder.AddMatchingUsage(AudioUsageKind.Media);
+            captureBuilder.AddMatchingUsage(AudioUsageKind.Game);
+            captureBuilder.AddMatchingUsage(AudioUsageKind.Unknown);
+            using AudioPlaybackCaptureConfiguration capture = captureBuilder.Build()
+                ?? throw new InvalidOperationException("Android no creó la configuración de audio.");
+            recordBuilder.SetAudioPlaybackCaptureConfig(capture);
+        }
         _record = recordBuilder.Build()
             ?? throw new InvalidOperationException("Android no creó la captura de audio.");
         if (_record.State != State.Initialized)
@@ -82,6 +100,8 @@ public sealed class NLAndroidAudioCapture : IAsyncDisposable
                 var writer = new VEProtocolWriter(stream);
                 await writer.WriteAudioSessionAsync(VEProtocolCodec.Raw, linked.Token);
                 byte[] buffer = new byte[VEProtocolConstants.RawAudioPacketBytesVE];
+                // Mono microphone reads half a packet; it is expanded to stereo into buffer.
+                byte[] readBuffer = _microphone ? new byte[buffer.Length / 2] : buffer;
                 var clock = Stopwatch.StartNew();
                 _record.StartRecording();
                 if (_record.RecordingState != RecordState.Recording)
@@ -90,11 +110,14 @@ public sealed class NLAndroidAudioCapture : IAsyncDisposable
                 ready.TrySetResult();
                 while (!linked.IsCancellationRequested)
                 {
-                    int count = _record.Read(buffer, 0, buffer.Length, (int)AudioRecordReadOptions.Blocking);
+                    int count = _record.Read(readBuffer, 0, readBuffer.Length, (int)AudioRecordReadOptions.Blocking);
                     if (count < 0) throw new IOException($"AudioRecord falló ({count}).");
                     if (count == 0) continue;
+                    ReadOnlyMemory<byte> payload = _microphone
+                        ? MonoToStereo(readBuffer.AsSpan(0, count), buffer)
+                        : buffer.AsMemory(0, count);
                     long ptsUs = clock.ElapsedTicks * 1_000_000L / Stopwatch.Frequency;
-                    await writer.WriteAudioPacketAsync(buffer.AsMemory(0, count), ptsUs, linked.Token);
+                    await writer.WriteAudioPacketAsync(payload, ptsUs, linked.Token);
                 }
             }
             catch (Exception ex)
@@ -108,6 +131,22 @@ public sealed class NLAndroidAudioCapture : IAsyncDisposable
                 RestoreLocalPlayback();
             }
         }
+    }
+
+    /// <summary>Duplicates each 16-bit little-endian mono sample into a left/right stereo frame.</summary>
+    private static ReadOnlyMemory<byte> MonoToStereo(ReadOnlySpan<byte> mono, byte[] stereo)
+    {
+        int samples = mono.Length / 2;
+        for (int i = 0; i < samples; i++)
+        {
+            byte lo = mono[2 * i];
+            byte hi = mono[2 * i + 1];
+            stereo[4 * i] = lo;
+            stereo[4 * i + 1] = hi;
+            stereo[4 * i + 2] = lo;
+            stereo[4 * i + 3] = hi;
+        }
+        return stereo.AsMemory(0, samples * 4);
     }
 
     private void MuteLocalPlayback()

@@ -19,6 +19,7 @@ public sealed record NLFileFrameV2(NLFileFrameKindV2 Kind, Guid TransferId, long
 /// <summary>FILES wire 2, after the existing authenticated JSON hello. No CONTROL/v1 framing is changed.</summary>
 public static class NLControlFileProtocolV2
 {
+    public const int Version = 2;
     public const int HeaderBytes = 36;
     public const int ChunkBytes = 65_536;
     public const int InitialWindowBytes = 262_144;

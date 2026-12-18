@@ -15,13 +15,13 @@ using System.Threading.Channels;
 
 namespace NOVORA.AndroidService;
 
-[Service(Name = "com.novora.appcontrol.VeLanCaptureService", Exported = false,
+[Service(Name = "com.linkcontrol.novora.VeLanCaptureService", Exported = false,
     ForegroundServiceType = ForegroundService.TypeMediaProjection)]
 internal sealed class NLAndroidServiceVeLanCapture : Service
 {
-    internal const string StartAction = "com.novora.appcontrol.VE_LAN_START";
-    internal const string StopAction = "com.novora.appcontrol.VE_LAN_STOP";
-    internal const string ReconfigureAction = "com.novora.appcontrol.VE_LAN_RECONFIGURE";
+    internal const string StartAction = "com.linkcontrol.novora.VE_LAN_START";
+    internal const string StopAction = "com.linkcontrol.novora.VE_LAN_STOP";
+    internal const string ReconfigureAction = "com.linkcontrol.novora.VE_LAN_RECONFIGURE";
     private const string ChannelId = "novora_ve_lan";
     private const int NotificationId = 316;
     private const string OfferExtra = "novora.ve.lan.offer";
@@ -47,6 +47,7 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
             SingleWriter = false
         });
     private CancellationTokenSource? _lifetime;
+    private CancellationTokenSource? _queuedLifetime;
     private Task _run = Task.CompletedTask;
     private NLAndroidVideoLanStreams? _streams;
     private MediaProjection? _projection;
@@ -56,6 +57,7 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
     private NLAndroidVideoCompositor? _compositor;
     private NLControlCapturePolicySession? _capturePolicySession;
     private NLControlNetworkCapabilities? _captureCapabilities;
+    private int _replacingRuns;
     private long _captureGeneration;
     private readonly NLControlCaptureTelemetrySequencer _captureTelemetrySequence = new();
     private NLAndroidAudioCapture? _audioCapture;
@@ -120,6 +122,7 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
         if (intent?.Action == StopAction)
         {
             TryCancel(_lifetime);
+            TryCancel(Volatile.Read(ref _queuedLifetime));
             _ = StopRemoteAndCaptureAsync();
             return StartCommandResult.NotSticky;
         }
@@ -132,9 +135,11 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
                 _reconfigurations.Writer.TryWrite(reconfigureOffer);
             return StartCommandResult.NotSticky;
         }
-        if (intent?.Action != StartAction || !_run.IsCompleted)
+        if (intent?.Action != StartAction)
             return StartCommandResult.NotSticky;
 
+        // startForegroundService exige StartForeground en cada inicio; salir antes hacía que
+        // Android cerrara la app cuando el usuario reintentaba mientras la captura previa cerraba.
         StartForeground(NotificationId, BuildNotification());
         string? offerJson = intent.GetStringExtra(OfferExtra);
 #pragma warning disable CS0618, CA1422
@@ -149,9 +154,45 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
             return StartCommandResult.NotSticky;
         }
 
-        _lifetime = new CancellationTokenSource();
-        _run = RunAsync((Result)result, projectionData, offer, _lifetime);
+        Task previous = _run;
+        bool replacing = !previous.IsCompleted;
+        var lifetime = new CancellationTokenSource();
+        if (replacing)
+        {
+            Interlocked.Increment(ref _replacingRuns);
+            TryCancel(_lifetime);
+            // Solo la última solicitud sigue pendiente: una intermedia ya no llega a capturar.
+            TryCancel(Interlocked.Exchange(ref _queuedLifetime, lifetime));
+        }
+        _run = RunAfterAsync(previous, replacing, (Result)result, projectionData, offer, lifetime);
         return StartCommandResult.NotSticky;
+    }
+
+    private async Task RunAfterAsync(
+        Task previous,
+        bool replacing,
+        Result result,
+        Intent projectionData,
+        NLControlVeLanOffer offer,
+        CancellationTokenSource lifetime)
+    {
+        // La captura anterior debe liberar proyección, códec y sockets antes de la nueva.
+        if (replacing)
+        {
+            try { await previous.ConfigureAwait(false); } catch { }
+            Interlocked.CompareExchange(ref _queuedLifetime, null, lifetime);
+            int waiting = Interlocked.Decrement(ref _replacingRuns);
+            if (lifetime.IsCancellationRequested)
+            {
+                lifetime.Dispose();
+                // Sin otra solicitud detrás, nadie más cierra el servicio.
+                if (waiting == 0) await StopRemoteAndCaptureAsync().ConfigureAwait(false);
+                return;
+            }
+            StartForeground(NotificationId, BuildNotification());
+        }
+        _lifetime = lifetime;
+        await RunAsync(result, projectionData, offer, lifetime).ConfigureAwait(false);
     }
 
     private async Task RunAsync(
@@ -171,6 +212,8 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
             bool canReceiveLanFiles = NLAndroidLanFileReceiver.TryCreate(this,
                 out NLAndroidLanFileReceiver? fileReceiver);
             var lanClient = new NLAndroidVideoLanClient();
+            if (offer.FilesWireVersion == 2)
+                NLAndroidServiceFilesV2.MarkV2Negotiated(offer.CaptureGeneration);
             _streams = await lanClient.ConnectAsync(
                 effectiveOffer, canReceiveLanFiles || offer.FilesWireVersion == 2, lifetime.Token)
                 .ConfigureAwait(false);
@@ -208,7 +251,8 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
             {
                 if (!OperatingSystem.IsAndroidVersionAtLeast(29))
                     throw new NotSupportedException("El audio de pantalla requiere Android 10 o posterior.");
-                _audioCapture = new NLAndroidAudioCapture(this, _projection, offer.MuteDeviceAudio);
+                _audioCapture = new NLAndroidAudioCapture(this, _projection, offer.MuteDeviceAudio,
+                    offer.AudioSource == NLControlAudioSource.Microphone);
                 await _audioCapture.StartAsync(_streams.Audio, lifetime.Token).ConfigureAwait(false);
                 audio = _audioCapture.Completion;
             }
@@ -240,15 +284,26 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
         NLControlVeLanOffer activeOffer = offer;
         while (!cancellationToken.IsCancellationRequested)
         {
+            int baseRotation = GetDisplayRotationDegrees();
             var encoderFailure = new TaskCompletionSource<Exception>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
             NLControlVideoSize encodedSize = await ConfigureVideoPipelineAsync(
                 activeOffer, ex => encoderFailure.TrySetResult(ex), cancellationToken).ConfigureAwait(false);
+            int maxPacketLength = VEProtocolConstants.NegotiateMaxPacketLengthVE(
+                encodedSize.Width,
+                encodedSize.Height,
+                activeOffer.Bitrate,
+                activeOffer.Fps);
             if (initialSession)
             {
                 await writer.WriteVideoSessionAsync(
                     VEProtocolCodec.H264,
-                    new VEProtocolSession(encodedSize.Width, encodedSize.Height, false, 0),
+                    new VEProtocolSession(
+                        encodedSize.Width,
+                        encodedSize.Height,
+                        false,
+                        0,
+                        maxPacketLength),
                     cancellationToken).ConfigureAwait(false);
             }
 
@@ -261,7 +316,8 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
             Task<NLControlVeLanOffer> reconfigured = _reconfigurations.Reader.ReadAsync(cancellationToken).AsTask();
             Task audioFailure = audioCompletion ?? Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             VEProtocolSession? pendingSession = initialSession
-                ? null : new VEProtocolSession(encodedSize.Width, encodedSize.Height, true, 0);
+                ? null : new VEProtocolSession(
+                    encodedSize.Width, encodedSize.Height, true, 0, maxPacketLength);
             long nextPresentationTimeUs = 0;
             NLControlVeLanOffer? nextOffer = null;
 
@@ -287,48 +343,55 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
                     while (_displayChanges.Reader.TryRead(out _)) { }
                     displayChanged = _displayChanges.Reader.WaitToReadAsync(cancellationToken).AsTask();
                     NLControlVideoSize next = GetCaptureSize(activeOffer.MaxSize);
-                    int rotation = GetDisplayRotationDegrees();
+                    int rotation = (GetDisplayRotationDegrees() - baseRotation + 360) % 360;
                     await _compositor!.UpdateSourceAsync(
                         next.Width, next.Height, rotation, cancellationToken).ConfigureAwait(false);
                     var metrics = Resources?.DisplayMetrics
                         ?? throw new InvalidOperationException("Pantalla no disponible.");
                     _display!.Resize(next.Width, next.Height, (int)metrics.DensityDpi);
                     pendingSession = new VEProtocolSession(
-                        encodedSize.Width, encodedSize.Height, true, rotation);
+                        encodedSize.Width, encodedSize.Height, true, rotation, maxPacketLength);
                     encoder.RequestKeyFrame();
                     continue;
                 }
                 if (!await packetReady.ConfigureAwait(false))
                     throw new EndOfStreamException("El codificador Android cerró el video.");
                 NLAndroidVideoPacket packet = packets.Current;
-                encoder.PacketDequeued(packet);
-                if (pendingSession is not null)
+                try
                 {
-                    // A size change also changes the codec configuration. Publish the
-                    // session before that configuration reaches the receiver.
-                    if (!packet.Configuration && !packet.KeyFrame)
+                    encoder.PacketDequeued(packet);
+                    if (pendingSession is not null)
                     {
-                        packetReady = packets.MoveNextAsync().AsTask();
-                        continue;
+                        // A size change also changes the codec configuration. Publish the
+                        // session before that configuration reaches the receiver.
+                        if (!packet.Configuration && !packet.KeyFrame)
+                        {
+                            packetReady = packets.MoveNextAsync().AsTask();
+                            continue;
+                        }
+                        await writer.WriteSessionUpdateAsync(pendingSession, cancellationToken)
+                            .ConfigureAwait(false);
+                        pendingSession = null;
                     }
-                    await writer.WriteSessionUpdateAsync(pendingSession, cancellationToken)
-                        .ConfigureAwait(false);
-                    pendingSession = null;
+                    long? presentationTimeUs = packet.PresentationTimeUs;
+                    if (presentationTimeUs is long sourcePts)
+                    {
+                        presentationTimeUs = Math.Max(nextPresentationTimeUs, sourcePts);
+                        nextPresentationTimeUs = presentationTimeUs.Value + 1;
+                    }
+                    long writeStarted = TimeProvider.System.GetTimestamp();
+                    encoder.Telemetry.BeginWrite();
+                    await writer.WriteVideoPacketAsync(
+                        packet.Payload, presentationTimeUs, packet.Configuration, packet.KeyFrame,
+                        cancellationToken).ConfigureAwait(false);
+                    encoder.Telemetry.RecordWrite(packet.Length, packet.Length + VEProtocolConstants.PacketHeaderSizeVE,
+                        TimeProvider.System.GetElapsedTime(writeStarted));
+                    packetReady = packets.MoveNextAsync().AsTask();
                 }
-                long? presentationTimeUs = packet.PresentationTimeUs;
-                if (presentationTimeUs is long sourcePts)
+                finally
                 {
-                    presentationTimeUs = Math.Max(nextPresentationTimeUs, sourcePts);
-                    nextPresentationTimeUs = presentationTimeUs.Value + 1;
+                    packet.Release();
                 }
-                long writeStarted = TimeProvider.System.GetTimestamp();
-                encoder.Telemetry.BeginWrite();
-                await writer.WriteVideoPacketAsync(
-                    packet.Payload, presentationTimeUs, packet.Configuration, packet.KeyFrame,
-                    cancellationToken).ConfigureAwait(false);
-                encoder.Telemetry.RecordWrite(packet.Payload.Length, packet.Payload.Length + VEProtocolConstants.PacketHeaderSizeVE,
-                    TimeProvider.System.GetElapsedTime(writeStarted));
-                packetReady = packets.MoveNextAsync().AsTask();
             }
 
             if (nextOffer is null) return;
@@ -344,9 +407,12 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
         NLControlVideoSize encodedSize = GetCaptureSize(offer.MaxSize);
         _captureGeneration = offer.CaptureGeneration;
         _captureCapabilities = offer.CaptureCapabilities;
+        int maximumFrameBytes = VEProtocolConstants.NegotiateMaxPacketLengthVE(
+            encodedSize.Width, encodedSize.Height, offer.Bitrate, offer.Fps);
         _encoder = new NLAndroidVideoEncoder(
             encodedSize.Width, encodedSize.Height, offer.Bitrate, offer.Fps,
-            failed, offer.CaptureGeneration);
+            failed, offer.CaptureGeneration, maximumFrameBytes,
+            mobileData: offer.CaptureCapabilities?.MobileData == true);
         _compositor = new NLAndroidVideoCompositor(
             _encoder.InputSurface, encodedSize.Width, encodedSize.Height,
             offer.CaptureGeneration > 0 && offer.CaptureCapabilities?.CaptureFramePacing == true ? offer.Fps : 0);
@@ -373,7 +439,7 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
         var activeCompositor = _compositor;
         _capturePolicySession = new NLControlCapturePolicySession(offer.CaptureGeneration, offer.Bitrate,
             offer.Fps, offer.CaptureCapabilities ?? new(), activeEncoder.TrySetTargetBitrate,
-            activeCompositor.TrySetTargetFps);
+            activeCompositor.TrySetTargetFps, mobileData: offer.CaptureCapabilities?.MobileData == true);
         return encodedSize;
     }
 
@@ -445,12 +511,7 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
     }
 
     private NLControlVideoSize GetCaptureSize(int maxSize)
-    {
-        var metrics = Resources?.DisplayMetrics
-            ?? throw new InvalidOperationException("Pantalla no disponible.");
-        return NLControlVideoSize.Fit(
-            Math.Max(2, metrics.WidthPixels), Math.Max(2, metrics.HeightPixels), maxSize);
-    }
+        => NLAndroidVideoEncoder.GetRealCaptureSize(this, maxSize);
 
     private int GetDisplayRotationDegrees()
     {
@@ -472,8 +533,11 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
             PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable);
         return new Notification.Builder(this, ChannelId)
             .SetSmallIcon(_smallIconResource != 0 ? _smallIconResource : Android.Resource.Drawable.IcMenuView)
-            .SetContentTitle("VisionEngine LAN activo")
-            .SetContentText("LINK Control comparte la pantalla con tu PC")
+            .SetContentTitle("VisionEngine · pantalla Wi-Fi")
+            .SetContentText("Compartiendo la pantalla con la PC por Wi-Fi")
+            .SetStyle(new Notification.BigTextStyle().BigText("Compartiendo la pantalla con la PC por Wi-Fi"))
+            .SetVisibility(NotificationVisibility.Public)
+            .SetOnlyAlertOnce(true).SetShowWhen(false)
             .SetOngoing(true)
             .AddAction(new Notification.Action.Builder(null, "Detener", pending).Build())
             .Build();
@@ -489,6 +553,7 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
             Interlocked.Exchange(ref _capturePolicySession, null)?.Close();
             try { await NLAndroidServiceFilesV2.DetachAsync(_captureGeneration).ConfigureAwait(false); }
             catch (Exception ex) { Android.Util.Log.Warn("NOVORA-VE-LAN", "Cierre FILES v2: " + ex.Message); }
+            finally { NLAndroidServiceFilesV2.ClearV2Negotiated(_captureGeneration); }
             try { _display?.Release(); } catch { }
             _display = null;
             if (_compositor is not null) await _compositor.DisposeAsync().ConfigureAwait(false);
@@ -508,13 +573,18 @@ internal sealed class NLAndroidServiceVeLanCapture : Service
             if (_streams is not null) await _streams.DisposeAsync().ConfigureAwait(false);
             _streams = null;
             lifetime?.Dispose();
-            try
+            // Si otra captura espera para reemplazar a esta, no se avisa a la PC (cerraría la
+            // oferta nueva) ni se detiene el servicio que la va a ejecutar.
+            if (Volatile.Read(ref _replacingRuns) == 0)
             {
-                if (_stopRemote is not null) await _stopRemote().ConfigureAwait(false);
+                try
+                {
+                    if (_stopRemote is not null) await _stopRemote().ConfigureAwait(false);
+                }
+                catch { }
+                StopForeground(StopForegroundFlags.Remove);
+                StopSelf();
             }
-            catch { }
-            StopForeground(StopForegroundFlags.Remove);
-            StopSelf();
         }
         finally
         {

@@ -8,7 +8,8 @@ public sealed record VEProtocolSession(
     int Width,
     int Height,
     bool ClientResized,
-    int RotationDegrees = 0)
+    int RotationDegrees = 0,
+    int MaxPacketLength = VEProtocolConstants.MaxPacketLengthVE)
 {
     public void ValidateVE()
     {
@@ -20,5 +21,9 @@ public sealed record VEProtocolSession(
         if (RotationDegrees is not (0 or 90 or 180 or 270))
             throw new InvalidDataException(
                 $"Rotación VisionEngine inválida: {RotationDegrees}.");
+        if (MaxPacketLength is < VEProtocolConstants.MinimumSessionPacketLengthVE or
+            > VEProtocolConstants.MaxPacketLengthVE)
+            throw new InvalidDataException(
+                $"Límite de paquete VisionEngine inválido: {MaxPacketLength}.");
     }
 }

@@ -5,7 +5,7 @@ using Uri = Android.Net.Uri;
 
 namespace NOVORA.AndroidStorage;
 
-/// <summary>Persistent SAF grant for the exact public root used by ADB: /sdcard/NOVORA.</summary>
+/// <summary>Persistent SAF grant for the user-selected Android reception folder (defaults cleanly to /sdcard/NOVORA).</summary>
 internal static class NLAndroidStorageNovoraFolder
 {
     private const string Preferences = "novora_files";
@@ -23,7 +23,7 @@ internal static class NLAndroidStorageNovoraFolder
 
         tree = Uri.Parse(stored)!;
         Uri selected = tree;
-        return IsNovoraRoot(selected) && context.ContentResolver!.PersistedUriPermissions.Any(permission =>
+        return IsValidTreeUri(selected) && context.ContentResolver!.PersistedUriPermissions.Any(permission =>
             permission.Uri == selected &&
             permission.IsReadPermission &&
             permission.IsWritePermission);
@@ -31,13 +31,22 @@ internal static class NLAndroidStorageNovoraFolder
 
     internal static void Save(Context context, Uri tree, ActivityFlags flags)
     {
-        if (!IsNovoraRoot(tree))
-            throw new InvalidOperationException("Selecciona NOVORA directamente dentro del almacenamiento interno, no otra carpeta.");
+        if (!IsValidTreeUri(tree))
+            throw new InvalidOperationException("Selecciona una carpeta válida en el almacenamiento del teléfono.");
 
         context.ContentResolver!.TakePersistableUriPermission(tree,
             flags & (ActivityFlags.GrantReadUriPermission | ActivityFlags.GrantWriteUriPermission));
         context.GetSharedPreferences(Preferences, FileCreationMode.Private)!
             .Edit()!.PutString(Key, tree.ToString())!.Apply();
+    }
+
+    internal static string GetDisplayName(Context context)
+    {
+        if (!TryGet(context, out Uri tree)) return "Sin configurar";
+        string docId = DocumentsContract.GetTreeDocumentId(tree) ?? "";
+        if (docId.StartsWith("primary:", StringComparison.Ordinal))
+            return "Almacenamiento interno/" + docId["primary:".Length..];
+        return string.IsNullOrWhiteSpace(docId) ? (tree.LastPathSegment ?? "Carpeta seleccionada") : docId;
     }
 
     internal static Uri GetOrCreateDirectory(ContentResolver resolver, Uri tree, IEnumerable<string> segments)
@@ -80,7 +89,6 @@ internal static class NLAndroidStorageNovoraFolder
         return current;
     }
 
-    private static bool IsNovoraRoot(Uri tree) =>
-        tree.Authority == "com.android.externalstorage.documents" &&
-        DocumentsContract.GetTreeDocumentId(tree) == "primary:NOVORA";
+    private static bool IsValidTreeUri(Uri tree) =>
+        tree.Scheme == "content" && !string.IsNullOrWhiteSpace(DocumentsContract.GetTreeDocumentId(tree));
 }

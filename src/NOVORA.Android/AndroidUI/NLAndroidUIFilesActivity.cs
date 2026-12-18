@@ -11,7 +11,7 @@ using Uri = Android.Net.Uri;
 namespace NOVORA.AndroidUI;
 
 /// <summary>User grants access to the visible NOVORA directory; no all-files permission.</summary>
-[Activity(Name = "com.novora.appcontrol.FilesActivity", Label = "Archivos LINK Control", Exported = false,
+[Activity(Name = "com.linkcontrol.novora.FilesActivity", Label = "Archivos LINK Control", Exported = false,
     Theme = "@android:style/Theme.Material.NoActionBar")]
 public sealed class NLAndroidUIFilesActivity : Activity
 {
@@ -48,10 +48,10 @@ public sealed class NLAndroidUIFilesActivity : Activity
         int padding = NLAndroidUIVisual.Dp(this, palette.PagePadding);
         layout.SetPadding(padding, padding, padding, padding);
         layout.SetBackgroundColor(Color.ParseColor(palette.Background));
-        _status = new TextView(this) { Text = "Elige la carpeta NOVORA del almacenamiento interno. Los archivos se organizan por tipo.", TextSize = 18 };
+        _status = new TextView(this) { Text = FormatFolderStatus(), TextSize = 17 };
         _status.SetTextColor(Color.ParseColor(palette.Text));
         layout.AddView(_status);
-        var choose = new Button(this) { Text = "Elegir o crear carpeta NOVORA" };
+        var choose = new Button(this) { Text = "Elegir carpeta de recepción" };
         NLAndroidUIVisual.Button(choose, true);
         choose.Click += (_, _) => StartActivityForResult(new Intent(Intent.ActionOpenDocumentTree)
             .AddFlags(ActivityFlags.GrantReadUriPermission | ActivityFlags.GrantWriteUriPermission | ActivityFlags.GrantPersistableUriPermission | ActivityFlags.GrantPrefixUriPermission), 1);
@@ -88,10 +88,14 @@ public sealed class NLAndroidUIFilesActivity : Activity
         {
             // Require the same shared root used by the existing ADB exchange.
             NLAndroidStorageNovoraFolder.Save(this, tree, data.Flags);
-            _status.Text = "Carpeta NOVORA vinculada. Las categorías se crean al abrirlas o recibir contenido.";
+            _status.Text = FormatFolderStatus();
         }
         catch (Exception ex) { _status.Text = ex.Message; }
     }
+
+    private string FormatFolderStatus() => NLAndroidStorageNovoraFolder.TryGet(this, out _)
+        ? $"Carpeta de recepción: {NLAndroidStorageNovoraFolder.GetDisplayName(this)}. Los archivos recibidos se organizan por tipo."
+        : "Elige cualquier carpeta del teléfono para recibir archivos (por defecto NOVORA). Los archivos se organizan por tipo.";
     private void OpenCategory(string category)
     {
         try

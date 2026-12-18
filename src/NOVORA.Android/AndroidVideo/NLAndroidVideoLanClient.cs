@@ -84,7 +84,15 @@ internal sealed class NLAndroidVideoLanClient
         }
     }
 
-    private const int VideoSendBufferBytes = 512 * 1024;
+    // Video the kernel may hold outside the packet queue's age guard. Linux doubles SO_SNDBUF,
+    // so 40 ms of bitrate here is ~80 ms in flight: enough for Wi-Fi bursts without hundreds
+    // of ms of invisible backlog (the former fixed 512 KiB was ~400 ms at 20 Mbps).
+    private const int MinimumVideoSendBufferBytes = 64 * 1024;
+    private const int MaximumVideoSendBufferBytes = 256 * 1024;
+
+    internal static int VideoSendBufferBytes(int bitrate) =>
+        (int)Math.Clamp(Math.Max(0L, bitrate) / 200L,
+            MinimumVideoSendBufferBytes, MaximumVideoSendBufferBytes);
 
     private static async Task<Stream> ConnectChannelAsync(
         IPAddress address,
@@ -95,13 +103,22 @@ internal sealed class NLAndroidVideoLanClient
     {
         var socket = new TcpClient(AddressFamily.InterNetwork) { NoDelay = true };
         // Kernel autotuning can grow the send buffer to megabytes: WriteAsync then returns
-        // while hundreds of ms of video wait unseen by the packet queue's age guard. 128 KiB
-        // still carries ~100 Mbps at a 10 ms Wi-Fi RTT.
-        if (ReferenceEquals(endpoint, offer.Video)) socket.SendBufferSize = VideoSendBufferBytes;
+        // while hundreds of ms of video wait unseen by the packet queue's age guard.
+        if (ReferenceEquals(endpoint, offer.Video))
+            socket.SendBufferSize = VideoSendBufferBytes(offer.Bitrate);
         SslStream? tls = null;
         try
         {
-            await socket.ConnectAsync(address, endpoint.Port, cancellationToken).ConfigureAwait(false);
+            // Sin límite, un puerto bloqueado por firewall espera el timeout TCP del sistema (~2 min).
+            using (var connectDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                connectDeadline.CancelAfter(TimeSpan.FromSeconds(10));
+                try { await socket.ConnectAsync(address, endpoint.Port, connectDeadline.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new IOException($"La PC no aceptó la conexión VE LAN en {address}:{endpoint.Port} (canal {endpoint.Channel}). Revisa el firewall privado de Windows.");
+                }
+            }
             tls = new SslStream(socket.GetStream(), leaveInnerStreamOpen: false,
                 (_, certificate, _, _) => certificate is not null &&
                     CryptographicOperations.FixedTimeEquals(

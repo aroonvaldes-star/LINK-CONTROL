@@ -13,16 +13,20 @@ using Resource = NOVORA.AndroidApp.Resource;
 
 namespace NOVORA.AndroidService;
 
-[Service(Name = "com.novora.appcontrol.ControlService", Exported = false,
+[Service(Name = "com.linkcontrol.novora.ControlService", Exported = false,
     ForegroundServiceType = ForegroundService.TypeConnectedDevice)]
 public sealed partial class NLAndroidServiceControl : Service
 {
     private const string Channel = "novora_control";
     private const int NotificationId = 214;
-    public const string DisconnectAction = "com.novora.appcontrol.DISCONNECT";
-    public const string StopVideoAction = "com.novora.appcontrol.STOP_VIDEO";
-    public const string UsbBootstrapAction = "com.novora.appcontrol.USB_BOOTSTRAP";
+    public const string DisconnectAction = "com.linkcontrol.novora.DISCONNECT";
+    public const string StopVideoAction = "com.linkcontrol.novora.STOP_VIDEO";
+    public const string MediaAction = "com.linkcontrol.novora.MEDIA";
+    public const string MediaExtra = "novora.media";
+    public const string UsbBootstrapAction = "com.linkcontrol.novora.USB_BOOTSTRAP";
     public const string UsbBootstrapExtra = "novora.usb";
+    public const string SendFilesAction = "com.linkcontrol.novora.SEND_FILES";
+    public const string CancelFilesAction = "com.linkcontrol.novora.CANCEL_FILES";
     public NLControlSession Session { get; } = new();
     public string InstanceId { get; } = Guid.NewGuid().ToString("N");
     private NLAndroidStorageTrustedPcs _trustedStore = null!;
@@ -49,6 +53,7 @@ public sealed partial class NLAndroidServiceControl : Service
     public string? RecoveryMessage { get; private set; }
     public event EventHandler? StatusChanged;
     private NLAndroidServiceControllerNotifications? _controllerNotifications;
+    private readonly NLAndroidNotificationPolicy _notificationPolicy = new();
     public bool TransferInProgress { get; private set; }
     public bool BeginFileTransfer()
     {
@@ -88,7 +93,7 @@ public sealed partial class NLAndroidServiceControl : Service
         Session.Changed += SessionChanged;
         NLAndroidVpnService.StatusChanged += InternetStatusChanged;
         _connectivity = (ConnectivityManager?)GetSystemService(ConnectivityService);
-        _network = _connectivity?.ActiveNetwork;
+        _network = IsPhysicalNonVpnNetwork(_connectivity, _connectivity?.ActiveNetwork) ? _connectivity?.ActiveNetwork : null;
         _networkWatch = new NLAndroidServiceNetworkWatch(this);
         _connectivity?.RegisterDefaultNetworkCallback(_networkWatch);
     }
@@ -97,6 +102,10 @@ public sealed partial class NLAndroidServiceControl : Service
     {
         if (intent?.Action == DisconnectAction) _ = DisconnectFromNotificationAsync();
         else if (intent?.Action == StopVideoAction) _ = SendNotificationCommandAsync("stopVideo");
+        else if (intent?.Action == MediaAction && intent.GetStringExtra(MediaExtra) is "startRecording" or "stopRecording")
+            _ = SendNotificationCommandAsync(intent.GetStringExtra(MediaExtra)!);
+        else if (intent?.Action == SendFilesAction) StartBackgroundFileTransfer(intent);
+        else if (intent?.Action == CancelFilesAction) CancelBackgroundFileTransfer();
         else if (intent?.Action == UsbBootstrapAction)
         {
             string text = intent.GetStringExtra(UsbBootstrapExtra) ?? "";
@@ -123,15 +132,25 @@ public sealed partial class NLAndroidServiceControl : Service
             {
                 reply = await Session.SendAsync("startLink");
                 if (!reply.Success || string.IsNullOrWhiteSpace(reply.Value))
-                    throw new InvalidOperationException(reply.Message);
+                    throw new InvalidOperationException(string.IsNullOrWhiteSpace(reply.Message)
+                        ? "La PC no confirmó el arranque de LinkEngine." : reply.Message);
                 var offer = System.Text.Json.JsonSerializer.Deserialize<NLControlLinkOffer>(reply.Value)
                     ?? throw new InvalidDataException("PC no entregó el transporte DATA LAN.");
                 NLAndroidVpnService.Start(this, offer);
             }
             else
             {
-                NLAndroidVpnService.Start(this);
                 reply = await Session.SendAsync("startLink");
+                if (!reply.Success || string.IsNullOrWhiteSpace(reply.Value))
+                    throw new InvalidOperationException(string.IsNullOrWhiteSpace(reply.Message)
+                        ? "La PC no confirmó el arranque de LinkEngine." : reply.Message);
+                var offer = System.Text.Json.JsonSerializer.Deserialize<NLControlUsbLinkOffer>(reply.Value)
+                    ?? throw new InvalidDataException("PC no entregó el token de sesión USB.");
+                if (offer.Transport != "USB" || !NLControlVpnProtocol.IsValidSessionToken(offer.Token))
+                    throw new InvalidDataException("PC entregó un token de sesión USB inválido.");
+                if (Session.Current.Generation != generation)
+                    throw new InvalidOperationException("La sesión cambió antes de iniciar la VPN USB.");
+                NLAndroidVpnService.Start(this, offer.Token);
             }
             if (!reply.Success || Session.Current.Generation != generation) StopLocalInternet();
             return reply;
@@ -197,7 +216,16 @@ public sealed partial class NLAndroidServiceControl : Service
         _freshLanPeer = null;
         BeginForeground();
         long operation = _operation;
-        try { await Session.ConnectUsbAsync(invitation); if (operation == _operation) { _freshInvitation = invitation; _usbInvitation = null; } }
+        try
+        {
+            await Session.ConnectUsbAsync(invitation);
+            if (operation == _operation)
+            {
+                _freshInvitation = invitation;
+                _usbInvitation = null;
+                _ = PrepareLanFallbackAsync(invitation.Fingerprint, operation);
+            }
+        }
         finally { RenderNotification(); }
     }
     public async Task ConnectLanAsync(NLControlLanPeer peer, string pairingCode)
@@ -309,7 +337,9 @@ public sealed partial class NLAndroidServiceControl : Service
         string expectedFingerprint = invitation?.Fingerprint ?? lanPeer!.Fingerprint;
         long operation = _operation;
         var reply = await Session.SendAsync("trust.enroll", SafeName(Build.Model ?? "Android"));
-        if (!reply.Success || reply.TrustedPc is not { } peer) throw new InvalidOperationException(reply.Message);
+        if (!reply.Success || reply.TrustedPc is not { } peer)
+            throw new InvalidOperationException(string.IsNullOrWhiteSpace(reply.Message)
+                ? "La PC no confirmó la autorización guardada." : reply.Message);
         if (operation != _operation || Session.Current.Generation != state.Generation) throw new System.OperationCanceledException();
         peer.Validate();
         string expectedHost = invitation?.Host ?? lanPeer!.Host;
@@ -373,13 +403,14 @@ public sealed partial class NLAndroidServiceControl : Service
     {
         try
         {
-            int[] delays = [1, 3, 8];
-            for (int attempt = 0; attempt < delays.Length; attempt++)
+            // NOVORA_DYNAMIC_CONNECTION_V1: LINK Control keeps trying while it runs in foreground;
+            // «Desconectar», forgetting the PC or a rejected identity end the recovery.
+            for (int attempt = 0; ; attempt++)
             {
-                RecoveryMessage = $"Reconectando con {SafeName(peer.PcName)} · intento {attempt + 1}/3";
+                RecoveryMessage = $"Reconectando con {SafeName(peer.PcName)} · intento {attempt + 1}";
                 RenderNotification();
                 StatusChanged?.Invoke(this, EventArgs.Empty);
-                await Task.Delay(TimeSpan.FromSeconds(delays[attempt]), cancellation.Token);
+                await Task.Delay(RecoveryDelay(attempt), cancellation.Token);
                 if (operation != _operation || !_foreground || _destroyed) return;
                 try
                 {
@@ -395,7 +426,6 @@ public sealed partial class NLAndroidServiceControl : Service
                 catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException or System.OperationCanceledException or ObjectDisposedException)
                 { if (cancellation.IsCancellationRequested) return; }
             }
-            RecoveryMessage = "No se recuperó el enlace después de 3 intentos. Revisa la red y conecta desde PC guardadas.";
         }
         catch (System.OperationCanceledException) { }
         catch (Exception)
@@ -417,11 +447,14 @@ public sealed partial class NLAndroidServiceControl : Service
     {
         if (_destroyed) throw new ObjectDisposedException(nameof(NLAndroidServiceControl));
         StartForegroundService(new Intent(this, typeof(NLAndroidServiceControl)));
-        var notification = BuildNotification("Preparando conexión con NOVORA PC…", true);
+        _notificationPolicy.Reset();
+        var presentation = CaptureNotificationState("Preparando conexión con NOVORA PC…", true);
+        var notification = BuildNotification(presentation);
         if (OperatingSystem.IsAndroidVersionAtLeast(29))
             StartForeground(NotificationId, notification, ForegroundService.TypeConnectedDevice);
         else StartForeground(NotificationId, notification);
         _foreground = true;
+        _notificationPolicy.MarkPublished(presentation);
     }
     private async Task DisconnectFromNotificationAsync()
     {
@@ -444,23 +477,28 @@ public sealed partial class NLAndroidServiceControl : Service
             _main.Post(() => { if (!_destroyed) callback(); });
         }
     }
-    private void SessionChanged(object? sender, NLControlSessionState state) => Post(() =>
+    private void SessionChanged(object? sender, NLControlSessionState state)
     {
-        var current = Session.Current;
-        TryAnnounceNetworkCapabilities(current);
-        PublishAutomaticUsbDiagnostics();
-        _controllerNotifications?.Update(current.Generation, current.Snapshot?.ExIn);
-        if (_internetStopGeneration >= 0) _ = StopRemoteInternetAfterFailureAsync();
-        if (_internetOwned && Volatile.Read(ref _internetControlHandoff) == 0 &&
-            current.ShouldStopOwnedInternet(_internetStarting)) StopLocalInternet();
-        if (Session.Current.Phase == NLControlSessionPhase.Lost && !_retrying && _foreground && _recoveryPeer is { } peer)
+        if (!_notificationPolicy.TryQueue()) return;
+        Post(() =>
         {
-            _retrying = true;
-            _recovery = new CancellationTokenSource();
-            _ = RecoverAsync(peer, _recovery, _operation);
-        }
-        RenderNotification();
-    });
+            _notificationPolicy.BeginDrain();
+            var current = Session.Current;
+            TryAnnounceNetworkCapabilities(current);
+            PublishAutomaticUsbDiagnostics();
+            _controllerNotifications?.Update(current.Generation, current.Snapshot?.ExIn);
+            if (_internetStopGeneration >= 0) _ = StopRemoteInternetAfterFailureAsync();
+            if (_internetOwned && Volatile.Read(ref _internetControlHandoff) == 0 &&
+                current.ShouldStopOwnedInternet(_internetStarting)) StopLocalInternet();
+            if (Session.Current.Phase == NLControlSessionPhase.Lost && !_retrying && _foreground && _recoveryPeer is { } peer)
+            {
+                _retrying = true;
+                _recovery = new CancellationTokenSource();
+                _ = RecoverAsync(peer, _recovery, _operation);
+            }
+            RenderNotification();
+        });
+    }
     private static string SafeName(string name)
     {
         string safe = new(name.Take(48).Where(c => char.IsLetterOrDigit(c) || c is ' ' or '-' or '_' or '.').ToArray());
@@ -470,7 +508,7 @@ public sealed partial class NLAndroidServiceControl : Service
     {
         if (state.Phase != NLControlSessionPhase.Connected || state.Snapshot is not { } snapshot)
             return "Preparando conexión con NOVORA PC…";
-        string transport = state.Transport == "USB" ? "USB" : "LAN";
+        string transport = state.Transport == "USB" ? NLAndroidRouteLabel.Display("USB") : "LAN";
         string connection = $"{SafeName(snapshot.PcName)} · {transport}\nVideo {(snapshot.VideoRunning ? "activo" : "detenido")} · Bitrate {SafeName(snapshot.Bitrate)}";
         if (snapshot.Media is not { } media) return connection;
         string recording = media.Starting ? "Preparando grabación…" : media.Recording
@@ -486,26 +524,53 @@ public sealed partial class NLAndroidServiceControl : Service
         var manager = (NotificationManager)GetSystemService(NotificationService)!;
         if (running)
         {
-            if (_foreground) manager.Notify(NotificationId, BuildNotification(RecoveryMessage ?? Describe(state), true));
+            if (_foreground)
+            {
+                var presentation = CaptureNotificationState(RecoveryMessage ?? Describe(state), true);
+                if (_notificationPolicy.NeedsPublish(presentation))
+                {
+                    manager.Notify(NotificationId, BuildNotification(presentation));
+                    _notificationPolicy.MarkPublished(presentation);
+                }
+            }
             return;
         }
-        if (state.Phase == NLControlSessionPhase.Disconnected) manager.Cancel(NotificationId);
+        if (state.Phase == NLControlSessionPhase.Disconnected)
+        {
+            manager.Cancel(NotificationId);
+            _notificationPolicy.Reset();
+        }
         if (!_foreground) return;
         StopForeground(StopForegroundFlags.Remove);
         _foreground = false;
         StopSelf();
         // A lost session can remain visible as an ordinary notification, never as a running service.
         if (state.Phase == NLControlSessionPhase.Lost && NotificationsAllowed())
-            manager.Notify(NotificationId, BuildNotification(RecoveryMessage ?? "Conexión perdida. Abre NOVORA para preparar un nuevo enlace.", false));
+        {
+            var presentation = CaptureNotificationState(RecoveryMessage ?? "Conexión perdida. Abre LINK Control para preparar un nuevo enlace.", false);
+            manager.Notify(NotificationId, BuildNotification(presentation));
+            _notificationPolicy.MarkPublished(presentation);
+        }
     }
     private bool NotificationsAllowed() => !OperatingSystem.IsAndroidVersionAtLeast(33) ||
         CheckSelfPermission(Android.Manifest.Permission.PostNotifications) == Permission.Granted;
-    private Notification BuildNotification(string message, bool ongoing)
+    private NLAndroidNotificationState CaptureNotificationState(string message, bool ongoing)
     {
         var state = Session.Current;
         var media = state.Phase == NLControlSessionPhase.Connected ? state.Snapshot?.Media : null;
-        string title = media?.Starting == true ? "NOVORA · Preparando grabación" :
-            media?.Recording == true ? "NOVORA · Grabando" : "NOVORA · Control PC";
+        string title = media?.Starting == true ? "Preparando grabación" :
+            media?.Recording == true ? "Grabando la pantalla" :
+            state.Phase == NLControlSessionPhase.Lost ? "Conexión con PC perdida" : "Conexión con PC";
+        string summary = NLAndroidNotificationPolicy.PublicSummary(
+            NLAndroidRouteLabel.IsWifi(state.Transport, this) ? "LAN" : state.Transport,
+            state.Phase == NLControlSessionPhase.Connected, state.Phase == NLControlSessionPhase.Lost,
+            state.Snapshot?.VideoRunning == true, state.Snapshot?.Engines?.LinkRunning == true,
+            media?.Recording == true, media?.Starting == true);
+        return new(title, message, summary, ongoing, state.Snapshot?.Engines?.VideoCanStop == true, state.Generation,
+            media?.CanRecord == true, media is { Recording: true } or { Starting: true });
+    }
+    private Notification BuildNotification(NLAndroidNotificationState presentation)
+    {
         var open = PendingIntent.GetActivity(this, 214,
             new Intent(this, typeof(NLAndroidUIActivity)).AddFlags(ActivityFlags.SingleTop | ActivityFlags.ClearTop),
             PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable)!;
@@ -513,19 +578,28 @@ public sealed partial class NLAndroidServiceControl : Service
             new Intent(this, typeof(NLAndroidServiceControl)).SetAction(DisconnectAction),
             PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable)!;
         var generic = new Notification.Builder(this, Channel)
-            .SetSmallIcon(Resource.Drawable.novora_notification).SetContentTitle("NOVORA")
-            .SetContentText("Control de PC").SetContentIntent(open).Build();
+            .SetSmallIcon(Resource.Drawable.novora_notification).SetContentTitle(presentation.Title)
+            .SetContentText(presentation.PublicMessage)
+            .SetStyle(new Notification.BigTextStyle().BigText(presentation.PublicMessage))
+            .SetContentIntent(open).SetVisibility(NotificationVisibility.Public)
+            .SetOnlyAlertOnce(true).SetShowWhen(false).Build();
         var builder = new Notification.Builder(this, Channel)
-            .SetSmallIcon(Resource.Drawable.novora_notification).SetContentTitle(title)
-            .SetContentText(message).SetStyle(new Notification.BigTextStyle().BigText(message))
+            .SetSmallIcon(Resource.Drawable.novora_notification).SetContentTitle(presentation.Title)
+            .SetContentText(presentation.Message).SetStyle(new Notification.BigTextStyle().BigText(presentation.Message))
             .SetContentIntent(open).SetOnlyAlertOnce(true)
-            .SetOngoing(ongoing).SetAutoCancel(!ongoing).SetVisibility(NotificationVisibility.Private)
+            .SetShowWhen(false)
+            .SetOngoing(presentation.Ongoing).SetAutoCancel(!presentation.Ongoing).SetVisibility(NotificationVisibility.Private)
             .SetPublicVersion(generic);
-        if (ongoing)
+        if (presentation.Ongoing)
         {
-            if (state.Snapshot?.Engines?.VideoCanStop == true)
-                builder.AddAction(NotificationServiceAction(216, StopVideoAction, "Detener pantalla"));
-            builder.AddAction(new Notification.Action.Builder(null, "Desconectar", disconnect).Build());
+            // Android muestra como máximo tres acciones: grabar, pantalla y desconectar caben siempre.
+            var actions = new List<Notification.Action>();
+            if (presentation.Recording) actions.Add(NotificationServiceAction(217, MediaAction, "Detener grabación", MediaExtra, "stopRecording"));
+            else if (presentation.CanRecord) actions.Add(NotificationServiceAction(217, MediaAction, "Grabar", MediaExtra, "startRecording"));
+            if (presentation.CanStopVideo && !presentation.Recording)
+                actions.Add(NotificationServiceAction(216, StopVideoAction, "Detener pantalla"));
+            actions.Add(new Notification.Action.Builder(null, "Desconectar", disconnect).Build());
+            foreach (var action in actions.Take(3)) builder.AddAction(action);
         }
         return builder.Build();
     }
@@ -551,11 +625,21 @@ public sealed partial class NLAndroidServiceControl : Service
             Post(RenderNotification);
         }
     }
+    private static bool IsPhysicalNonVpnNetwork(ConnectivityManager? connectivity, AndroidNetNetwork? network)
+    {
+        if (connectivity is null || network is null) return false;
+        NetworkCapabilities? caps = connectivity.GetNetworkCapabilities(network);
+        return caps is not null && !caps.HasTransport(TransportType.Vpn);
+    }
+
     private sealed class NLAndroidServiceNetworkWatch(NLAndroidServiceControl owner) : ConnectivityManager.NetworkCallback
     {
         public override void OnAvailable(AndroidNetNetwork network) => owner.Post(() =>
         {
             if (owner._destroyed) return;
+            // Activating LinkEngine's own VPN changes Android's default network to a VPN transport:
+            // ignore VPN networks so VE and the LAN Control session are never torn down when LE starts.
+            if (!IsPhysicalNonVpnNetwork(owner._connectivity, network)) return;
             var previous = owner._network;
             owner._network = network;
             if (previous is not null && !previous.Equals(network)) owner.LoseLan();
@@ -575,6 +659,7 @@ public sealed partial class NLAndroidServiceControl : Service
     }
     public override void OnDestroy()
     {
+        CancelBackgroundFileTransfer();
         _controllerNotifications = null;
         NLAndroidVpnService.StatusChanged -= InternetStatusChanged;
         StopLocalInternet();
