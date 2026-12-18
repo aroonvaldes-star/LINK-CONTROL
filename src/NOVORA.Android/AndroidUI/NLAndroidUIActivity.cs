@@ -135,6 +135,7 @@ public sealed partial class NLAndroidUIActivity : Activity
     protected override void OnCreate(Bundle? state)
     {
         base.OnCreate(state);
+        NOVORA.Localization.NLLocalization.SetLanguage(NLAndroidUITheme.GetLanguage(this));
         _requestedPage = Intent?.GetStringExtra("novora.page");
         _requestedGeneration = Intent?.GetLongExtra("novora.generation", -1) ?? -1;
         _requestedRevision = Intent?.GetLongExtra("novora.revision", -1) ?? -1;
@@ -225,18 +226,29 @@ public sealed partial class NLAndroidUIActivity : Activity
         });
         var androidFeaturesSection = new LinearLayout(this) { Orientation = Orientation.Vertical };
         _body = androidFeaturesSection;
-        _body.AddView(NLAndroidUIComponents.SectionTitle(this, "Funciones del teléfono"));
+        _body.AddView(NLAndroidUIComponents.SectionTitle(this, NOVORA.Localization.NLLocalization.T("Idioma / Language", "Language / Idioma")));
         Card(() => {
-            Label("PERMISOS DEL TELÉFONO", 15);
-            Muted("Permisos necesarios para compartir pantalla, enviar archivos y controlar el teléfono.");
-            _cfgAccessibilityState = StatusLine("Control remoto", "Comprobando...");
-            Button("Activar control remoto", () => { OpenAndroidSettings(Android.Provider.Settings.ActionAccessibilitySettings); return Task.CompletedTask; });
-            _cfgPermissionsState = StatusLine("Notificaciones y audio", "Comprobando...");
-            Button("Dar permisos", () => { RequestFilesTabPermissions(); return Task.CompletedTask; });
-            _cfgBatteryState = StatusLine("Mantener activa en segundo plano", "Comprobando...");
-            Button("Permitir sin límite de batería", () => { RequestIgnoreBatteryOptimizations(); return Task.CompletedTask; });
-            _cfgFolderState = StatusLine("Carpeta para guardar archivos", "Comprobando...");
-            Button("Elegir carpeta", () => { OpenFilesFolderPicker(); return Task.CompletedTask; });
+            Label(NOVORA.Localization.NLLocalization.T("IDIOMA DE LA APLICACIÓN", "APP LANGUAGE"), 15);
+            Muted(NOVORA.Localization.NLLocalization.T(
+                $"Idioma actual: {(NOVORA.Localization.NLLocalization.IsEnglish ? "English" : "Español")}",
+                $"Current language: {(NOVORA.Localization.NLLocalization.IsEnglish ? "English" : "Español")}"));
+            Button("Español", () => { NLAndroidUITheme.SetLanguage(this, "es"); Recreate(); return Task.CompletedTask; });
+            Button("English", () => { NLAndroidUITheme.SetLanguage(this, "en"); Recreate(); return Task.CompletedTask; });
+        });
+        _body.AddView(NLAndroidUIComponents.SectionTitle(this, NOVORA.Localization.NLLocalization.T("Funciones del teléfono", "Phone features")));
+        Card(() => {
+            Label(NOVORA.Localization.NLLocalization.T("PERMISOS DEL TELÉFONO", "PHONE PERMISSIONS"), 15);
+            Muted(NOVORA.Localization.NLLocalization.T(
+                "Permisos necesarios para compartir pantalla, enviar archivos y controlar el teléfono.",
+                "Permissions required to share screen, send files, and control your phone."));
+            _cfgAccessibilityState = StatusLine(NOVORA.Localization.NLLocalization.T("Control remoto", "Remote control"), NOVORA.Localization.NLLocalization.T("Comprobando...", "Checking..."));
+            Button(NOVORA.Localization.NLLocalization.T("Activar control remoto", "Enable remote control"), () => { OpenAndroidSettings(Android.Provider.Settings.ActionAccessibilitySettings); return Task.CompletedTask; });
+            _cfgPermissionsState = StatusLine(NOVORA.Localization.NLLocalization.T("Notificaciones y audio", "Notifications and audio"), NOVORA.Localization.NLLocalization.T("Comprobando...", "Checking..."));
+            Button(NOVORA.Localization.NLLocalization.T("Dar permisos", "Grant permissions"), () => { RequestFilesTabPermissions(); return Task.CompletedTask; });
+            _cfgBatteryState = StatusLine(NOVORA.Localization.NLLocalization.T("Mantener activa en segundo plano", "Keep active in background"), NOVORA.Localization.NLLocalization.T("Comprobando...", "Checking..."));
+            Button(NOVORA.Localization.NLLocalization.T("Permitir sin límite de batería", "Allow unrestricted battery"), () => { RequestIgnoreBatteryOptimizations(); return Task.CompletedTask; });
+            _cfgFolderState = StatusLine(NOVORA.Localization.NLLocalization.T("Carpeta para guardar archivos", "Folder for saved files"), NOVORA.Localization.NLLocalization.T("Comprobando...", "Checking..."));
+            Button(NOVORA.Localization.NLLocalization.T("Elegir carpeta", "Choose folder"), () => { OpenFilesFolderPicker(); return Task.CompletedTask; });
         });
         settingsSections.AddView(androidFeaturesSection, new LinearLayout.LayoutParams(-1, -2));
         settingsSections.AddView(linkSection, new LinearLayout.LayoutParams(-1, -2));
@@ -280,7 +292,7 @@ public sealed partial class NLAndroidUIActivity : Activity
         wordmark.SetImageResource(Resource.Drawable.novora_brand);
         wordmark.SetScaleType(ImageView.ScaleType.FitStart);
         wordmark.SetAdjustViewBounds(true);
-        wordmark.SetColorFilter(NLAndroidUITheme.IsDark(this) ? Color.White : Color.ParseColor("#0F172A"));
+        wordmark.SetColorFilter(Color.White);
         row.AddView(wordmark, new LinearLayout.LayoutParams(0, Dp(34), 1));
         var themePill = new Button(this);
         themePill.SetAllCaps(false);
@@ -1094,7 +1106,7 @@ public sealed partial class NLAndroidUIActivity : Activity
         theme.Click += (_, _) => { NLAndroidUITheme.Toggle(this); Recreate(); };
         var brand = page.FindViewById<ImageView>(Resource.Id.header_logo)!;
         brand.SetImageResource(Resource.Drawable.novora_brand);
-        brand.SetColorFilter(NLAndroidUITheme.IsDark(this) ? Color.White : Color.ParseColor("#0F172A"));
+        brand.SetColorFilter(Color.White);
         brand.SetBackgroundColor(Color.Transparent);
         brand.ContentDescription = "NOVORA-LINK";
     }
@@ -1781,10 +1793,10 @@ public sealed partial class NLAndroidUIActivity : Activity
     private void BuildTabs(LinearLayout root)
     {
         _tabExIn = TabButton("ExIn", Android.Resource.Drawable.IcMenuCompass, () => ShowPage(_exInPage));
-        _tabEngines = TabButton("MOTORES", Android.Resource.Drawable.IcMenuSlideshow, () => ShowPage(_enginesPage));
-        _tabHome = TabButton("INICIO", Resource.Drawable.link_control_emblem, () => ShowPage(_dashboardPage));
-        _tabFiles = TabButton("ARCHIVOS", Android.Resource.Drawable.IcMenuSave, () => { RefreshFilesTabUi(_snapshot); ShowPage(_filesPage); });
-        _tabSettings = TabButton("CONFIG", Android.Resource.Drawable.IcMenuPreferences, () => { RefreshAndroidFeaturesConfigUi(); ShowPage(_settingsPage); });
+        _tabEngines = TabButton(NOVORA.Localization.NLLocalization.T("MOTORES", "ENGINES"), Android.Resource.Drawable.IcMenuSlideshow, () => ShowPage(_enginesPage));
+        _tabHome = TabButton(NOVORA.Localization.NLLocalization.T("INICIO", "HOME"), Resource.Drawable.link_control_emblem, () => ShowPage(_dashboardPage));
+        _tabFiles = TabButton(NOVORA.Localization.NLLocalization.T("ARCHIVOS", "FILES"), Android.Resource.Drawable.IcMenuSave, () => { RefreshFilesTabUi(_snapshot); ShowPage(_filesPage); });
+        _tabSettings = TabButton(NOVORA.Localization.NLLocalization.T("CONFIG", "SETTINGS"), Android.Resource.Drawable.IcMenuPreferences, () => { RefreshAndroidFeaturesConfigUi(); ShowPage(_settingsPage); });
         foreach (var tab in new[] { _tabExIn, _tabEngines, _tabHome, _tabFiles, _tabSettings })
             root.AddView(tab, new LinearLayout.LayoutParams(0, Dp(62), 1));
     }

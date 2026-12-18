@@ -13,6 +13,7 @@ internal static class NLAndroidUITheme
 {
     private const string Preferences = "novora.android.ui";
     private const string ThemeKey = "theme";
+    private const string LanguageKey = "language";
 
     internal static readonly NLAndroidUIPalette Dark = new(
         "#0A0F11", "#171C1E", "#20282C", "#2B3A40",
@@ -43,5 +44,18 @@ internal static class NLAndroidUITheme
     {
         var value = IsDark(context) ? "light" : "dark";
         context.GetSharedPreferences(Preferences, FileCreationMode.Private)?.Edit()?.PutString(ThemeKey, value)?.Apply();
+    }
+
+    internal static string GetLanguage(Context context)
+    {
+        string? saved = context.GetSharedPreferences(Preferences, FileCreationMode.Private)?.GetString(LanguageKey, null);
+        return string.IsNullOrWhiteSpace(saved) ? NOVORA.Localization.NLLocalization.CurrentLanguage : NOVORA.Localization.NLLocalization.Normalize(saved);
+    }
+
+    internal static void SetLanguage(Context context, string language)
+    {
+        string normalized = NOVORA.Localization.NLLocalization.Normalize(language);
+        context.GetSharedPreferences(Preferences, FileCreationMode.Private)?.Edit()?.PutString(LanguageKey, normalized)?.Apply();
+        NOVORA.Localization.NLLocalization.SetLanguage(normalized);
     }
 }
